@@ -88,6 +88,76 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 `archivebox.env` они переопределены (§5). Сервис слушает только `127.0.0.1`, nginx его **не проксирует**, а Chrome
 не может к нему обратиться (§6).
 
+### 4.1. Контракт для Следопыта
+
+Клиента в Следопыте ещё нет; это договорённость, по которой он пишется. Изменение схем ниже ломает Следопыт —
+менять только обратно совместимо или в обоих проектах сразу.
+
+**Общее.** База `http://127.0.0.1:5797/api/v1/`, заголовок `X-ArchiveBox-API-Key: <token>` (или
+`Authorization: Bearer <token>`); `?api_key=` не использовать. Токен — суперпользователя, один на Следопыт, в его
+`config.ini`. Ошибки: 401 — токен; 404 — нет объекта (`{"succeeded": false, "message": …}`); 422 — запрос не прошёл
+проверку (`{"detail": …}`); 503 — прочие ошибки сервера (тот же формат, что у 404).
+
+**1. Поставить захват** — `POST cli/add`, JSON:
+
+```json
+{
+  "urls": ["https://example.com/page"],
+  "plugins": "chrome,archivewebpage,pdf,title,favicon,headers,redirects,ssl,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "depth": 0,
+  "parser": "url_list",
+  "only_new": false,
+  "persona": "Default",
+  "tag": "ft:<job id>",
+  "snapshot_max_size": 0,
+  "crawl_timeout": 0
+}
+```
+
+- `plugins` — строка через запятую, подмножество `RULEAKS_API_ALLOWED_PLUGINS` (§5): только WACZ — без `pdf`, только
+  PDF — без `archivewebpage`. Другой плагин или пустая строка → 422 с перечнем разрешённых.
+- `only_new=false` обязательно, иначе повторный архив того же URL не снимется. `snapshot_max_size` (байт) и
+  `crawl_timeout` (сек), `0` — без лимита; соблюдение — открытый вопрос §10.
+- `tag` — только id задачи, без данных досье; нужен, чтобы найти снимок, если ответ `cli/add` потерян.
+- Ответ 200: `{"success": true, "errors": [], "result": {"crawl_id": "<uuid>", "num_snapshots": 0, "snapshot_ids": [],
+  "queued_urls": [...]}, ...}`. **`crawl_id` сохранить сразу** — по нему опрос и удаление. `snapshot_ids` обычно
+  пуст: снимок создаёт runner позже.
+
+**2. Дождаться** — `GET core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true` (или `?tag=ft:<job id>`),
+ответ `{"count": N, "items": [Snapshot], …}` (страница до 200, `limit`/`offset`); при `depth=0` снимок один. Пока `items` пуст — crawl ещё не начат.
+Поля `Snapshot`, которые читает Следопыт:
+
+| Поле | Значение |
+|---|---|
+| `id`, `crawl_id`, `url`, `title` | идентификаторы, итоговый заголовок страницы |
+| `status` | `queued` → `started` → `sealed` (готово); `paused`; `deleting` — удаляется |
+| `output_dir` | **абсолютный путь папки снимка на диске** (поле форка) |
+| `archive_path` | путь URL веб-интерфейса — **не путь на диске**, не использовать |
+| `output_size` | суммарный размер, байт |
+| `archiveresults[]` | по результату на хук: `plugin`, `hook_name`, `status`, `output_str` (текст ошибки), `output_files` (`{"<относительный путь>": {"size", "mimetype", "extension", …}}`), `output_size`, `start_ts`, `end_ts` |
+
+Статус результата: `succeeded`, `failed`, `skipped`, `noresults` — конечные; `queued`, `started`, `backoff`
+(повтор), `paused` — нет. Готово, когда `status == "sealed"`. Ошибка плагина — не ошибка задачи (§3, п. 5):
+пользователю показывается статус по каждому плагину. Интервал опроса — секунды; общий срок ожидания Следопыт
+задаёт сам и по его истечении удаляет crawl (п. 4).
+
+**3. Забрать файлы** — с диска, не по HTTP. Путь файла из `output_files` результата (как
+`ArchiveResult._resolve_output_file_path`): ключ с `"root_relative": true` или уже начинающийся с `<plugin>/` —
+`<output_dir>/<ключ>`; иначе `<output_dir>/<plugin>/<ключ>`. Ключи с `..` или абсолютные — отбрасывать. Для архива:
+`archivewebpage` → `*.wacz`, `pdf` → `output.pdf`; метаданные `title`/`headers`/`redirects`/`ssl` — маленькие
+JSON/текст, идут в `manifest.json`. Следопыт читает файлы правами группы на чтение `data/archive/` и считает sha256
+каждого. Путь брать только из `output_dir`, собственную сборку пути не делать.
+
+**4. Удалить** — после загрузки на Диск (или по сроку при сбое): `DELETE crawls/crawl/{crawl_id}` → 200
+`{"success": true, "crawl_id", "deleted_count", "deleted_snapshots"}`. Удаление синхронное: снимки, их файлы, папка
+crawl с логами и строки БД. 404 — уже удалён (считать успехом). `DELETE core/snapshot/{id}` **не использовать**:
+он асинхронный и оставляет строку Crawl с URL цели и папку crawl. Тег задачи после удаления crawl остаётся: найти
+его id в `GET core/tags` по `name == "ft:<job id>"` и удалить `DELETE core/tag/{id}` (id — число). Страховка от
+забытых снимков — `DELETE_AFTER=1d` на стороне ArchiveBox.
+
+Не используются: `core/snapshot/{id}` PATCH, `cli/update|remove|search|schedule`, файловые эндпоинты
+`crawls/crawl/{id}/files/*`, админка и веб-страницы снимков.
+
 ## 5. Плагины
 
 Плагины берутся из пакета `abx-plugins`, версия зафиксирована в `pyproject.toml`/`uv.lock`. В каждом запросе

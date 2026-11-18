@@ -97,6 +97,9 @@ Secrets go to `/srv/archivebox/archivebox.env` (mode 600) or `ArchiveBox.conf` �
 
 ## API used by Следопыт
 
+Full client contract (requests, responses, statuses, file paths, deletion): `docs/ARCHITECTURE.md` §4.1. The client
+in Следопыт is not written yet.
+
 `/api/v1/`, header `X-ArchiveBox-API-Key` (or Bearer; never `?api_key=`), one superuser service token:
 `POST cli/add` (`AddCommandSchema` in `api/v1_cli.py`: `urls`, `plugins` as a comma-separated string, `depth=0`,
 `tag="ft:<job id>"`, `persona="Default"`, `only_new=false`, `snapshot_max_size`, `crawl_timeout`; returns `crawl_id`),
