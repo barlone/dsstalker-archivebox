@@ -767,7 +767,7 @@ class TestSnapshotProgressStats:
         output_dir = Path(snapshot.output_dir) / "screenshot"
         output_dir.mkdir(parents=True, exist_ok=True)
         screenshot_file = output_dir / "screenshot.png"
-        shutil.copyfile(REPO_ROOT / "docs" / "_static" / "icon.png", screenshot_file)
+        shutil.copyfile(REPO_ROOT / "archivebox" / "templates" / "static" / "archive.png", screenshot_file)  # RuLeaks: docs/_static removed
 
         _process, result = real_hash_projection
         ArchiveResult.objects.filter(pk=result.pk).update(

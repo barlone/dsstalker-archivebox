@@ -72,7 +72,7 @@ from archivebox.config.common import (
 from archivebox.base_models.models import PagedQuerySet
 from archivebox.misc.db import run_db_analyze_batch
 from archivebox.core.shutdown_util import foreground_shutdown_signals, raise_if_shutdown_requested
-from archivebox.plugins.discovery import get_plugin_catalog
+from archivebox.plugins.discovery import get_capture_plugin_catalog, get_plugin_catalog
 from archivebox.search.sonic_daemon import register_sonic_daemon_event_handler
 from archivebox.workers.models import ACTIVE_STATE_LEASE_SECONDS
 from archivebox.uuid_compat import compact_uuid
@@ -208,7 +208,7 @@ class CrawlRunner:
     ):
         self.crawl = crawl
         self.bus = create_bus(name=_bus_name("ArchiveBox", str(crawl.id)), total_timeout=3600.0)
-        self.catalog = get_plugin_catalog()
+        self.catalog = get_capture_plugin_catalog()  # RuLeaks: never run forbidden plugins
         self.process_service = HookProcessService(
             self.bus,
             emit_jsonl=False,
@@ -1978,7 +1978,7 @@ async def _run_install(plugin_names: list[str] | None = None) -> None:
     from archivebox.machine.models import Machine
     from archivebox.plugins.discovery import get_enabled_plugins
 
-    catalog = get_plugin_catalog()
+    catalog = get_capture_plugin_catalog()  # RuLeaks: no binaries for forbidden plugins
     config = get_config(include_machine=False)
     machine = await sync_to_async(Machine.current, thread_sensitive=True)()
     derived_config = normalize_runtime_config(

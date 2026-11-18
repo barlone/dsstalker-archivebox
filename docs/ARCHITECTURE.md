@@ -25,7 +25,7 @@ ArchiveBox — по сути «обработчик заданий» с REST API
  │                │  REST, X-ArchiveBox-API-Key                              │
  │                ▼                                                          │
  │  ArchiveBox (Python 3.13, user archivebox, 127.0.0.1:5797)                │
- │     uvicorn (API) + orchestrator ──► хуки плагинов ──► Chrome / wget / …  │
+ │     uvicorn (API) + runner ──► хуки плагинов ──► Chrome (WACZ, PDF)       │
  │                │                         │                                │
  │                │ данные снимков: /srv/archivebox/data/archive/…           │
  │                │   (группа archivebox-read: Следопыт читает файлы)        │
@@ -44,13 +44,21 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 2. Следопыт ставит задачу в свою очередь (одна активная на пользователя, ограничение на процесс — как у
    `pages/jobs.ts`) и вызывает `POST /api/v1/cli/add`:
    `{ "urls": [url], "depth": 0, "plugins": "<allowlist §5>", "only_new": false, "tag": "ft:<job id>",
-   "snapshot_max_size": …, "crawl_timeout": … }`. В `tag` — только id задачи, без данных досье.
-3. Следопыт опрашивает `GET /api/v1/core/snapshots?tag=ft:<job id>` / `GET /api/v1/core/snapshot/{id}`:
-   `status`, `archiveresults[]` (статус каждого плагина), `archive_path`, `output_size`. Позже опрос можно
-   заменить вебхуками (`django-signal-webhooks` уже есть в зависимостях).
-4. По завершении Следопыт читает файлы прямо с диска из `archive_path` (общий LXC, группа на чтение — не через HTTP),
-   считает sha256 каждого файла, загружает выбранные файлы на Диск пользователя (resumable upload), пишет в досье
-   запись архива (§7) и удаляет снимок: `DELETE /api/v1/core/snapshot/{id}` (файлы и строки БД).
+   "persona": "Default", "snapshot_max_size": …, "crawl_timeout": … }`. `plugins` — **строка через запятую**,
+   не массив; пустая строка значит «все включённые» — не отправлять. `only_new=false` обязательно (по умолчанию
+   upstream пропускает URL, уже бывший в любом crawl). В `tag` — только id задачи, без данных досье.
+   Ответ содержит `crawl_id`; `snapshot_ids` почти всегда пуст — снимки создаёт runner позже.
+3. Следопыт опрашивает `GET /api/v1/core/snapshots?tag=ft:<job id>` (или `?crawl_id=…`) /
+   `GET /api/v1/core/snapshot/{id}?with_archiveresults=true`: `status`, `archiveresults[]` (статус каждого
+   плагина), `output_dir`, `output_size`. Позже опрос можно заменить вебхуками (`django-signal-webhooks` уже есть).
+4. По завершении Следопыт читает файлы прямо с диска из **`output_dir`** — абсолютный путь папки снимка
+   (`/srv/archivebox/data/archive/users/<user>/snapshots/<дата>/<домен>/<uuid hex>`; поле добавлено форком).
+   `archive_path` — путь URL веб-интерфейса, а не путь на диске. Чтение — общий LXC, группа на чтение, не через HTTP.
+   Следопыт считает sha256 каждого файла, загружает выбранные файлы на Диск пользователя (resumable upload), пишет
+   в досье запись архива (§8) и удаляет **crawl целиком**: `DELETE /api/v1/crawls/crawl/{crawl_id}` (снимки, папка
+   crawl с логами, строки БД), затем тег `DELETE /api/v1/core/tag/{id}`. `DELETE core/snapshot/{id}` удаляет
+   только снимок (асинхронно, статус `deleting`) и оставляет строку Crawl с URL цели и папку crawl с логами.
+   Страховка на случай сбоя — `DELETE_AFTER=1d` (deploy/archivebox.env.example).
 5. Ошибка любого плагина — не ошибка задачи: архив сохраняется с тем, что получилось, а статус по плагинам
    показывается пользователю («скриншот — есть, PDF — нет: таймаут»).
 
@@ -64,33 +72,64 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 
 | Вызов | Зачем |
 |---|---|
-| `POST cli/add` | поставить URL на захват (`AddCommandSchema`: `urls`, `plugins`, `depth`, `tag`, `persona`, `snapshot_max_size`, `crawl_timeout`, `only_new`) |
-| `GET core/snapshots`, `GET core/snapshot/{id}` | статус, результаты плагинов, `archive_path`, размеры |
+| `POST cli/add` | поставить URL на захват (`AddCommandSchema`: `urls`, `plugins`, `depth`, `tag`, `persona`, `snapshot_max_size`, `crawl_timeout`, `only_new`); запрещённый плагин в `plugins` → 422 |
+| `GET core/snapshots`, `GET core/snapshot/{id}` | статус, результаты плагинов, `output_dir` (путь на диске), размеры |
 | `GET core/archiveresults` | подробности по плагинам (ошибки, выходные файлы) |
-| `DELETE core/snapshot/{id}` | удалить снимок после загрузки на Диск |
+| `DELETE crawls/crawl/{id}`, `DELETE core/tag/{id}` | удалить crawl (снимки, файлы, логи) и тег задачи после загрузки на Диск |
 
-Остальное (админка `/admin/`, публичные страницы, `cli/schedule`, `search`, экспорт индекса) не используется.
-Часть эндпоинтов upstream объявлена с `auth=None` (`core/snapshots/export/*`, `crawls/crawl/{id}/files/*`),
-поэтому сервис слушает только `127.0.0.1`, nginx его **не проксирует**, а Chrome не может к нему обратиться (§6).
+Токен — только заголовком: upstream принимает и `?api_key=`, но ключ в URL попадает в логи. API требует токен
+суперпользователя.
+
+Остальное (админка `/admin/`, публичные страницы, `cli/schedule`, `search`, экспорт тегов) не используется.
+Без авторизации upstream отдаёт: `auth/get_api_token` (логин+пароль → токен, перебор с loopback),
+`auth/check_api_token`, `crawls/crawl/{id}/files/*` и `core/snapshot/{id}/screencast.jpg` (по правам crawl/снимка),
+`core/tags/autocomplete/` (при `PUBLIC_INDEX`), а также веб-страницы снимков `/archive/…`, `/snapshot/…`,
+`/public/` при `PERMISSIONS=public` / `PUBLIC_INDEX=True` — это **значения upstream по умолчанию**, поэтому в
+`archivebox.env` они переопределены (§5). Сервис слушает только `127.0.0.1`, nginx его **не проксирует**, а Chrome
+не может к нему обратиться (§6).
 
 ## 5. Плагины
 
 Плагины берутся из пакета `abx-plugins`, версия зафиксирована в `pyproject.toml`/`uv.lock`. В каждом запросе
 Следопыт передаёт **явный список** — никогда «всё включённое».
 
-**Разрешены** (базовый набор): `chrome` (общий браузер), `title`, `favicon`, `headers`, `redirects`, `ssl`,
-`singlefile` (одна HTML-страница), `screenshot`, `pdf`, `chrome_mhtml`, `hashes` (манифест sha256).
-**По флажку пользователя**: `ytdlp` (видео, с `YTDLP_MAX_SIZE`), `gallerydl`, `archivewebpage` (WACZ),
-`readability`/`htmltotext` (текст для поиска в досье).
+**Поддерживаются два формата архива: WACZ и PDF.** Разрешены только:
+- форматы — `archivewebpage` (WACZ: страница со всеми ресурсами, воспроизводится в ReplayWeb.page) и `pdf`;
+- браузер — `chrome` (общий для обоих);
+- метаданные для карточки архива и `manifest.json` — `title`, `favicon`, `headers`, `redirects`, `ssl`;
+- очистка страницы перед снятием — `modalcloser`, `istilldontcareaboutcookies` (баннеры кук), `ublock` (реклама,
+  трекеры), `infiniscroll` (догрузка ленты).
 
-**Запрещены всегда** (выключены в конфиге, при необходимости вырезаются патчем форка):
+Следопыт может передать подмножество (например, только WACZ или только PDF). Список задан в
+`RULEAKS_API_ALLOWED_PLUGINS` (`deploy/archivebox.env.example`, поле `ServerConfig` в `config/common.py`):
+`POST cli/add` с любым другим плагином или с пустым `plugins` отвечает 422. Тот же набор в `PLUGINS` — включённые
+по умолчанию, поэтому `archivebox-cli install` ставит бинари только для них. Это ограничение API, а не runner'а:
+upstream-тесты и CLI по-прежнему запускают любые незапрещённые плагины. Остальные механизмы захвата (`singlefile`,
+`screenshot`, `chrome_mhtml`, `ytdlp`, `gallerydl`, `wget`, `readability`, `htmltotext`, `dom`, `hashes`, парсеры
+ссылок…) не используются. Глубина всегда `depth=0`, `parser` — `url_list`.
+
+**Запрещены всегда — блокируются кодом форка.** Конфигом их не выключить: явный список `plugins` в crawl
+перекрывает `*_ENABLED=False` (upstream `config/common.py`, «Crawl PLUGINS is a frozen selector»). Поэтому
+`RULEAKS_FORBIDDEN_PLUGINS` в `archivebox/plugins/discovery.py`: каталог захвата (`get_capture_plugin_catalog()`,
+им пользуются runner, установка бинарей и вывод `*_ENABLED`) не содержит этих плагинов и всех, кто от них зависит;
+`POST cli/add` с таким именем в `plugins` отвечает 422. Флаги `*_ENABLED=False` в `archivebox.env` — второй рубеж.
+Тест: `archivebox/tests/test_ruleaks_capture_api.py`.
 - `archivedotorg` — отправляет URL в Wayback Machine: публичная утечка интереса к цели;
-- `twocaptcha` — обход капчи через сторонний сервис;
-- ИИ-плагины (`claudecode*`, `claudechrome`, `opencode`, `autosummary`, `autotag`, `stagehand`) — содержимое
-  уходит третьим лицам;
-- облачные загрузчики, требующие аккаунтов (`googledrive`, `dropbox`, `onedrive`, `mega`, `notion`, …) —
-  вне задачи;
-- `wget` — тысячи мелких файлов, неудобно для Диска; WARC при необходимости даёт `archivewebpage` (WACZ — один файл).
+- `twocaptcha` — обход капчи через сторонний сервис (upstream включает по умолчанию);
+- `tlsnotary` — публичный верификатор видит имя хоста цели;
+- ИИ-плагины (`claudecode*`, `claudechrome`, `opencode`, `importers_browser`) — содержимое уходит третьим лицам;
+- облачные и SaaS-загрузчики (`box`, `canva`, `dropbox`, `figma`, `googledocs`, `googledrive`, `iclouddrive`, `mega`,
+  `microsoft365`, `miro`, `nextcloud`, `notion`, `onedrive`, `protondocs`, `protondrive`, `wetransfer`) — вне задачи,
+  часть действует от имени аккаунта (`canva` создаёт копию в аккаунте).
+
+После обновления `abx-plugins` — пройти список плагинов (`ls .venv/lib/python3.13/site-packages/abx_plugins/plugins`)
+и дописать новые, отправляющие данные третьим лицам.
+
+`opentimestamps` (хэш манифеста в публичные календари) не входит в разрешённый список и выключен в `archivebox.env`.
+
+**Поиск.** `SEARCH_BACKEND_ENGINE` по умолчанию `sonic`, и `search_backend_sonic` добавляется к **любому** списку
+плагинов (демон + индекс текста страниц целей, который удаление снимка не чистит). В `archivebox.env` —
+`SEARCH_BACKEND_ENGINE=` (пусто).
 
 Соцсети (Instagram, Facebook, TikTok, X, частично VK) анонимному headless-браузеру показывают стену входа или
 WAF. Профили с куками (`personas`) — отдельное решение: аккаунт, через который снимаем, рискует блокировкой и
@@ -100,34 +139,61 @@ WAF. Профили с куками (`personas`) — отдельное реше
 
 - **Пользователь и каталоги.** Системный пользователь `archivebox`; код `/srv/archivebox/app` (этот репозиторий),
   данные `/srv/archivebox/data` (`archivebox init` выполняется в нём, там же `ArchiveBox.conf`, `lib/` с бинарями
-  abxpkg, `personas/`). Следопыт входит в группу с правом чтения `data/archive/` — файлы снимков он читает
-  напрямую. Права на запись — только у `archivebox`.
-- **Python.** 3.13 ставится через `uv` (`uv python install 3.13`), не из пакетов ОС. Зависимости — `uv sync --frozen`.
-  Бинари плагинов (Chrome, Node, single-file, yt-dlp, ffmpeg) ставит `archivebox install` в `data/lib`.
+  abxpkg, `personas/`), домашний каталог для кэшей Chrome/npm `/srv/archivebox/home`. Следопыт входит в группу с
+  правом чтения `data/archive/` — файлы снимков он читает напрямую. Права на запись — только у `archivebox`.
+- **Окружение.** Всё — в `/srv/archivebox/archivebox.env` (600) по образцу `deploy/archivebox.env.example`: БД,
+  каталоги, список «всегда выключено» (§5). Ручные команды — только через `deploy/bin/archivebox-cli` (тот же файл
+  окружения): без `ARCHIVEBOX_DATABASE_ENGINE=postgres` `archivebox init` молча создаст SQLite-коллекцию.
+- **Python.** 3.13 ставится через `uv` (`UV_PYTHON_INSTALL_DIR=/srv/archivebox/python uv python install 3.13`), не
+  из пакетов ОС и не в `/home` (его закрывает `ProtectHome=yes`, а `.venv/bin/python` — ссылка на этот Python).
+  Зависимости — `uv sync --frozen --no-dev`. Extras (`ldap`, `sonic`, `debug`) и пакеты для ненужных функций
+  (`sonic-client`, `browser-cookie3`, `ipython` в рантайме) из форка убраны.
+- **Бинари — только для WACZ и PDF.** Так как `PLUGINS` в `archivebox.env` перечисляет только разрешённые плагины,
+  `archivebox-cli init --install` ставит в `ABXPKG_LIB_DIR` лишь: Chrome (через puppeteer), Node 24.22.1 (ровно эта
+  версия, от неё же pnpm-пакеты `abxbus`, `@puppeteer/browsers`, `puppeteer`), расширения Chrome ArchiveWeb.page,
+  uBlock Origin Lite и I Still Don't Care About Cookies (из Chrome Web Store) и `pdftoppm`. Без single-file, yt-dlp,
+  ffmpeg, wget, sonic и пр. Upstream по умолчанию кладёт бинари в `~/.config/abx/lib`; в `archivebox.env` —
+  `ABXPKG_LIB_DIR=/srv/archivebox/data/lib`, `HOME`/`XDG_*` — `/srv/archivebox/home`.
+- **Системные пакеты (root, один раз).** `apt install poppler-utils` (`pdftoppm` для плагина `pdf`) и системные
+  библиотеки Chrome (puppeteer ставит их с `--install-deps`, но для этого нужен root — проще поставить заранее:
+  `npx @puppeteer/browsers install chrome --install-deps` от root либо пакеты из документации puppeteer). Ставит ли
+  abxpkg Node 24.22.1 сам без root, или его надо положить в `PATH` заранее, — проверить на прототипе (§10).
 - **Запуск.** systemd-юнит (`deploy/systemd/ruleaks-archivebox.service`) с `archivebox server` (BIND_ADDR по
-  умолчанию `127.0.0.1:5797`; supervisord внутри поднимает uvicorn и orchestrator).
+  умолчанию `127.0.0.1:5797`; supervisord внутри поднимает `worker_uvicorn` (API), `worker_runner` (`archivebox run`)
+  и watchdog). Без `ExecReload`: ArchiveBox обрабатывает SIGHUP как остановку. `KillMode=mixed` — SIGTERM сначала
+  главному процессу, остатки (Chrome) добиваются по `TimeoutStopSec`.
 - **Ресурсы.** Один Chrome на тяжёлой странице — 1–2 ГБ. Без лимита он отправит в OOM весь LXC вместе со
-  Следопытом. В юните: `MemoryMax=`, `MemoryHigh=`, `CPUQuota=`, `TasksMax=`; внутри ArchiveBox — `MEMORY_LIMIT`
-  на хук, 1–2 захвата одновременно. Проверить, что делегирование cgroup v2 в LXC работает (`systemctl show -p MemoryMax`).
+  Следопытом. В юните: `MemoryMax=`, `MemoryHigh=`, `CPUQuota=`, `TasksMax=`; внутри ArchiveBox —
+  `CHROME_MEMORY_LIMIT` (по умолчанию 0) и 1–2 захвата одновременно (как ограничить число параллельных crawl —
+  открытый вопрос §10). Проверить, что делегирование cgroup v2 в LXC работает (`systemctl show -p MemoryMax`).
 - **Песочница Chrome.** `CHROME_SANDBOX=True` (по умолчанию) требует user namespaces внутри LXC (обычно
   `features: nesting=1` у контейнера). `--no-sandbox` для чужих страниц не допускается.
-- **Ограничения systemd.** `ProtectSystem=strict`, `ReadWritePaths=/srv/archivebox/data`, `ProtectHome=yes`,
-  `PrivateTmp=yes`, `NoNewPrivileges=yes` (совместимо с песочницей Chrome на user namespaces).
+- **Ограничения systemd.** `ProtectSystem=strict`, `ReadWritePaths=/srv/archivebox/data /srv/archivebox/home`,
+  `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (совместимо с песочницей Chrome на user namespaces; setuid
+  `chrome-sandbox` с ним не работает), `CapabilityBoundingSet=`, `RestrictAddressFamilies=` и пр. Нельзя:
+  `RestrictNamespaces=` (песочница Chrome) и `MemoryDenyWriteExecute=` (JIT V8).
 
 ### Сетевая изоляция
 
-Chrome, wget и yt-dlp открывают адреса из досье и идут по редиректам куда угодно; в upstream защиты от SSRF нет
+Chrome открывает адреса из досье и идут по редиректам куда угодно; в upstream защиты от SSRF нет
 (единственная проверка приватного адреса — в плагине `archivedotorg`). Изоляция делается фильтром nftables по
-владельцу сокета (`deploy/nftables/archivebox-egress.nft`), действует на всё, что запущено от `archivebox`:
+владельцу сокета (`deploy/nftables/archivebox-egress.nft`), действует на всё, что запущено от `archivebox`.
+Правила вынесены в отдельную цепочку (`meta skuid archivebox jump archivebox_out`): пакеты без сокета-владельца
+(NDP, IGMP, MLD ядра) фильтр не трогает — иначе запрет `ff00::/8`/`fe80::/10` сломал бы IPv6 всего контейнера.
 
 - ответы на входящие соединения (`ct state established,related`) пропускаются — Следопыт ходит в API на 127.0.0.1;
 - разрешён PostgreSQL: ровно `<pg host>:5432`;
 - разрешён DNS только к настроенному резолверу (если это `127.0.0.53` systemd-resolved или резолвер в LAN);
 - **loopback разрешён**, потому что Chrome управляется через CDP на случайном порту `127.0.0.1`, — кроме портов
-  чужих локальных сервисов: Следопыт, nginx, сам API ArchiveBox (5797), всё прочее, что слушает в контейнере;
+  чужих локальных сервисов (TCP и UDP): Следопыт, nginx, сам API ArchiveBox (5797), всё прочее, что слушает в
+  контейнере. Запрет портов действует на **любой** собственный адрес контейнера (`fib daddr type local`), а прочие
+  собственные не-loopback адреса (внешний IP LXC) закрыты полностью;
 - запрещены все остальные приватные и служебные диапазоны: `10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
-  `100.64/10`, `0/8`, multicast, IPv6 ULA/link-local, IPv4-mapped IPv6;
+  `100.64/10`, `0/8`, TEST-NET, multicast, IPv6 ULA/link-local, IPv4-mapped/NAT64, 6to4 (`2002::/16`), Teredo;
 - всё прочее (публичный интернет) разрешено.
+
+Список запрещённых портов хрупок: новый локальный сервис открыт для Chrome, пока его порт не внесён в
+`LOCAL_DENY_PORTS`. Надёжнее — unix-сокеты у локальных сервисов (см. ниже).
 
 Фильтр по IP назначения закрывает и редиректы, и DNS-rebinding — без правки кода плагинов. Если правила nftables
 внутри непривилегированного LXC не применяются, то же правило ставится на хосте Proxmox по UID пользователя
@@ -147,11 +213,12 @@ loopback для него не нужно.
 подключение.
 
 Настройка — штатная, без правок кода (`archivebox/config/common.py` `DatabaseConfig`):
-`ARCHIVEBOX_DATABASE_ENGINE=postgres`, `…_HOST`, `…_PORT`, `…_NAME`, `…_USER`, `…_PASSWORD` (в `ArchiveBox.conf`
-секции `[DATABASE_CONFIG]` или в окружении юнита). Django подключается через psycopg 3, поэтому `sslmode` и пр.
-задаются переменными libpq (`PGSSLMODE=require`, `PGSSLROOTCERT=…`) в окружении юнита.
+`ARCHIVEBOX_DATABASE_ENGINE=postgres`, `…_HOST`, `…_PORT`, `…_NAME`, `…_USER`, `…_PASSWORD` в
+`/srv/archivebox/archivebox.env` (его читают и юнит, и `deploy/bin/archivebox-cli`). Django подключается через
+psycopg 3, поэтому `sslmode` и пр. задаются переменными libpq (`PGSSLMODE=require`, `PGSSLROOTCERT=…`) там же.
+`SECRET_KEY` Django upstream генерирует сам и хранит в БД (`Machine.config`).
 
-Миграции — штатные Django (`archivebox init` / `archivebox update --migrate-only`). Свои изменения схемы форка —
+Миграции — штатные Django (`archivebox-cli init` / `archivebox-cli update --migrate-only`). Свои изменения схемы форка —
 только новыми миграциями, применённые не редактируются.
 
 ## 8. Хранение на Google Диске (сторона Следопыта)
@@ -165,9 +232,8 @@ loopback для него не нужно.
   зашифрованном виде; нужен проект Google Cloud с экраном согласия, доменом и политикой конфиденциальности
   (в статусе «Testing» refresh-токен живёт 7 дней). Picker требует правок CSP в nginx (`apis.google.com`,
   `docs.google.com`).
-- **Что загружается.** Несколько крупных файлов, а не дерево: `singlefile.html`, `screenshot.png`, `output.pdf`,
-  `.mhtml`, `.wacz` и видео по флажку, плюс `manifest.json` (URL, время, версии форка/плагинов, статусы плагинов,
-  sha256 каждого файла). Папка на Диске: `<выбранная папка>/<досье>/<домен> <дата>/`.
+- **Что загружается.** Два файла архива — `.wacz` и `.pdf` (или один из них), плюс `manifest.json` (URL, время,
+  версии форка/плагинов, статусы плагинов, метаданные `title`/`headers`/`redirects`/`ssl`, sha256 каждого файла). Папка на Диске: `<выбранная папка>/<досье>/<домен> <дата>/`.
 - **Запись в досье.** У веб-ссылки (`LinkItem`) — список архивов: дата, статусы, Drive file ids, sha256, размеры.
   При открытии файл сверяется с sha256 — пользователь может подменить файл на Диске.
 - **Просмотр.** Drive не показывает HTML: Следопыт скачивает файл токеном владельца и показывает в
@@ -188,9 +254,23 @@ loopback для него не нужно.
 - Обновление upstream — осознанно, на зафиксированный релиз, с прогоном тестов и проверкой списка плагинов и
   значений по умолчанию (новые плагины upstream включены по умолчанию — их надо проверять на утечки).
 - Удалено из upstream: Docker (Dockerfile, compose, скрипты `bin/*docker*`), релизный конвейер (PyPI/Docker/
-  staging, `.github`), сайт `publicsite/` (оставлена картинка-фикстура тестов), сборка документации; upstream-доки
-  перенесены в `docs/upstream/`. Ветки кода `IN_DOCKER` оставлены — они безвредны, а их вырезание увеличило бы
-  расхождение с upstream.
+  staging, `.github`), сайт `publicsite/` (оставлена картинка-фикстура тестов), сборка документации и сами
+  upstream-доки (см. <https://github.com/ArchiveBox/ArchiveBox/wiki>), `skills/` (инструкции upstream для агентов),
+  `bin/benchmark_db_backends.py`, `bin/fuzz_test.sh`, `bin/export_browser_history.sh`, dev-зависимости сборки
+  документации/CI/телеметрии (sphinx…, logfire, opentelemetry, viztracer, bottle), extras `ldap`/`sonic`/`debug`,
+  рантайм-зависимости `sonic-client`, `browser-cookie3`, `ipython`. Тесты на удалённые файлы Docker и тест
+  включённого LDAP (нужен python-ldap) убраны. Импорт cookies из локального браузера в persona
+  (`personas/importers.py`, `browser_cookie3`) без пакета падает ImportError — на сервере не используется. Ветки кода
+  `IN_DOCKER` оставлены — они безвредны, а их вырезание увеличило бы расхождение с upstream.
+- Неиспользуемые части upstream (поиск, импортёры, memento, progressmonitor, LDAP, MCP, расписания, вебхуки,
+  админка и шаблоны, лишние CLI-команды) **не вырезаются**: они спят, если их не настраивать, а удаление задело бы
+  миграции и импорты в core/api/services. Выключаются конфигом (§5, `deploy/archivebox.env.example`).
+- Правки кода форка (`grep -rn "RuLeaks:" archivebox`): запрет плагинов (`plugins/discovery.py`,
+  `config/common.py`, `services/runner.py`, `services/process_service.py`, `api/v1_cli.py`), allowlist API
+  `RULEAKS_API_ALLOWED_PLUGINS` (`config/common.py` `ServerConfig`, `api/v1_cli.py`), поле `output_dir` в
+  `SnapshotSchema` (`api/v1_core.py`); тесты — `tests/test_ruleaks_capture_api.py` и поправленные upstream-тесты,
+  которые использовали запрещённые плагины как пример.
+- bumpver: `tag=false`, `push=false` — форк не выпускает релизы.
 
 ## 10. Открытые вопросы (проверить прототипом)
 
@@ -200,4 +280,9 @@ loopback для него не нужно.
    иначе запрет этого порта для `archivebox` придётся снять.
 3. Picker + `drive.file`: создание файлов в выбранной папке (источники расходятся).
 4. Доля успешных снимков соцсетей без входа; нужны ли personas.
-5. Время и память захвата в LXC; сколько захватов одновременно.
+5. Время и память захвата в LXC; сколько захватов одновременно и чем ограничить число параллельных crawl
+   (`CRAWL_MAX_CONCURRENT_SNAPSHOTS` — только внутри одного crawl).
+6. Соблюдается ли `snapshot_max_size` и прерывает ли `crawl_timeout` уже запущенный хук (код в `abx-dl`).
+7. Ядро при старте обращается к ipinfo.io / ipify / ipapi.co (`machine/detect.py`, публичный IP и провайдер) — целей не
+   раскрывает, но это лишние сторонние контакты. nftables их не остановит (публичный интернет разрешён); убрать —
+   только правкой `RuLeaks:`.

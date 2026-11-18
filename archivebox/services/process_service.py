@@ -45,9 +45,9 @@ def normalize_process_env(env: dict) -> dict:
     }
     if selected_plugins:
         from archivebox.config.common import _plugin_enabled_config_keys
-        from archivebox.plugins.discovery import get_plugin_catalog
+        from archivebox.plugins.discovery import get_capture_plugin_catalog
 
-        selected_plugins = set(get_plugin_catalog().select(sorted(selected_plugins)))
+        selected_plugins = set(get_capture_plugin_catalog().select(sorted(selected_plugins)))  # RuLeaks
         for plugin_name, enabled_key in _plugin_enabled_config_keys().items():
             normalized.setdefault(enabled_key, "True" if plugin_name in selected_plugins else "False")
     return normalized

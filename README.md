@@ -6,4 +6,4 @@
 
 - Архитектура и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Развёртывание: `deploy/` (SQL роли и базы, systemd-юнит, фильтр nftables)
-- Оригинальная документация upstream: [docs/upstream/](docs/upstream/) (в т.ч. `README-upstream.md`)
+- Документация upstream (0.9.77): <https://github.com/ArchiveBox/ArchiveBox/wiki> — здесь не хранится

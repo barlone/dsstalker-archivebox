@@ -337,6 +337,9 @@ class ServerConfig(BaseConfigSet):
     )
     PUBLIC_INDEX: bool = Field(default=True)
     PUBLIC_ADD_VIEW: bool = Field(default=False)
+    # RuLeaks: plugins POST /api/v1/cli/add may request (comma-separated); requests with any other plugin or with an
+    # empty list are rejected. Empty setting = no restriction (upstream behaviour). docs/ARCHITECTURE.md §5
+    RULEAKS_API_ALLOWED_PLUGINS: str = Field(default="")
 
     ADMIN_USERNAME: str | None = Field(default=None)
     ADMIN_PASSWORD: str | None = Field(default=None)
@@ -918,10 +921,11 @@ class ArchiveBoxBaseConfig(
             disabled_plugins = [plugin_name for plugin_name, enabled_key in enabled_config_keys.items() if not getattr(self, enabled_key)]
         selected_plugin_roots = plugin_names
         if selected_plugin_roots:
-            from archivebox.plugins.discovery import get_plugin_catalog
+            from archivebox.plugins.discovery import get_capture_plugin_catalog
 
+            # RuLeaks: select from the capture catalog, so forbidden plugins never come out enabled
             selected_plugins = set(
-                get_plugin_catalog().select(
+                get_capture_plugin_catalog().select(
                     sorted(selected_plugin_roots),
                     disabled_names=disabled_plugins,
                 ),
@@ -933,9 +937,13 @@ class ArchiveBoxBaseConfig(
             selected_plugins.add(f"search_backend_{search_backend}")
         if respect_current_enabled:
             selected_plugins.difference_update(disabled_plugins)
+        from archivebox.plugins.discovery import is_forbidden_plugin
+
         for plugin_name, enabled_key in enabled_config_keys.items():
             if plugin_names or plugin_name in selected_plugins:
                 setattr(self, enabled_key, plugin_name in selected_plugins)
+            elif is_forbidden_plugin(plugin_name):  # RuLeaks: off even when env/file/defaults turn it on
+                setattr(self, enabled_key, False)
 
 
 def _build_archivebox_config_model(plugin_schemas: PluginSchemaDocuments) -> type[ArchiveBoxBaseConfig]:

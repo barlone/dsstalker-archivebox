@@ -41,6 +41,72 @@ def get_plugin_catalog() -> PluginCatalog:
     return PluginCatalog.discover(extra_plugin_dirs=[USER_PLUGINS_DIR], runtime="archivebox")
 
 
+# RuLeaks: plugins that must never run in this fork (docs/ARCHITECTURE.md §5): they send the target URL or page
+# content to third parties (Wayback Machine, 2Captcha, TLSNotary verifier, AI providers) or act on third-party
+# cloud/SaaS accounts. A crawl's explicit PLUGINS list overrides *_ENABLED=False, so config alone cannot stop them;
+# the capture catalog below drops them before hooks are selected, whatever the request or config says.
+RULEAKS_FORBIDDEN_PLUGINS: frozenset[str] = frozenset(
+    {
+        "archivedotorg",
+        "twocaptcha",
+        "tlsnotary",
+        # AI agents
+        "claudechrome",
+        "claudecode",
+        "claudecodecleanup",
+        "claudecodeextract",
+        "opencode",
+        "importers_browser",
+        # cloud / SaaS downloaders
+        "box",
+        "canva",
+        "dropbox",
+        "figma",
+        "googledocs",
+        "googledrive",
+        "iclouddrive",
+        "mega",
+        "microsoft365",
+        "miro",
+        "nextcloud",
+        "notion",
+        "onedrive",
+        "protondocs",
+        "protondrive",
+        "wetransfer",
+    },
+)
+RULEAKS_FORBIDDEN_PLUGIN_PREFIXES: tuple[str, ...] = ("claude",)
+
+
+def is_forbidden_plugin(name: str) -> bool:
+    """RuLeaks: True for plugins the capture runner must never execute."""
+    lower_name = name.strip().lower()
+    return lower_name in RULEAKS_FORBIDDEN_PLUGINS or lower_name.startswith(RULEAKS_FORBIDDEN_PLUGIN_PREFIXES)
+
+
+@lru_cache(maxsize=1)
+def get_capture_plugin_catalog() -> PluginCatalog:
+    """RuLeaks: the plugin catalog used to select and run hooks, without forbidden plugins.
+
+    Plugins that require a forbidden plugin, directly or transitively, are dropped too: PluginCatalog.select() still
+    runs a plugin whose dependency is missing from the catalog. The full catalog stays in use for presentation and
+    config of existing results.
+    """
+    catalog = get_plugin_catalog()
+    removed = {name.lower() for name in catalog if is_forbidden_plugin(name)}
+    allowed = {name: plugin for name, plugin in catalog.items() if name.lower() not in removed}
+    while dependents := [
+        name
+        for name, plugin in allowed.items()
+        if any(is_forbidden_plugin(dep) or dep.lower() in removed for dep in plugin.config.required_plugins)
+    ]:
+        for name in dependents:
+            allowed.pop(name)
+            removed.add(name.lower())
+    return type(catalog)(allowed)
+
+
 @lru_cache(maxsize=1)
 def get_plugin_config_resolver() -> PluginConfigResolver:
     return PluginConfigResolver(get_plugin_catalog())

@@ -1,5 +1,6 @@
 # RuLeaks.ArchiveBox — сервис захвата страниц для Следопыта (docs/ARCHITECTURE.md §6).
 # Пример: проверить пути, лимиты и окружение под конкретный LXC.
+#   install -d -o archivebox -g archivebox -m 750 /srv/archivebox/data /srv/archivebox/home
 #   install -m 644 deploy/systemd/ruleaks-archivebox.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now ruleaks-archivebox
 
@@ -14,31 +15,48 @@ Requires=nftables.service
 Type=simple
 User=archivebox
 Group=archivebox
+# DATA_DIR = текущий каталог
 WorkingDirectory=/srv/archivebox/data
-# Секреты (ARCHIVEBOX_DATABASE_PASSWORD, PGSSLMODE …) — в файле с правами 600, не в репозитории
+# Всё окружение (БД, ABXPKG_LIB_DIR, HOME, список «всегда выключено») — deploy/archivebox.env.example;
+# файл с правами 600, не в репозитории. Тот же файл читает deploy/bin/archivebox-cli.
 EnvironmentFile=/srv/archivebox/archivebox.env
-Environment=ARCHIVEBOX_DATABASE_ENGINE=postgres
 ExecStart=/srv/archivebox/app/.venv/bin/archivebox server
-ExecReload=/bin/kill -s HUP $MAINPID
+# Без ExecReload: ArchiveBox обрабатывает SIGHUP как остановку (core/shutdown_util.py)
 Restart=on-failure
 RestartSec=5
 UMask=0027
+
+# Остановка: SIGTERM сначала только supervisord, он гасит uvicorn/runner и хуки; остатки (Chrome) добиваются
+# по таймауту
+KillMode=mixed
+TimeoutStopSec=90
 
 # Ресурсы: Chrome не должен уронить весь LXC вместе со Следопытом
 MemoryHigh=3G
 MemoryMax=4G
 CPUQuota=200%
 TasksMax=512
+LimitNOFILE=65536
 
-# Ограничения файловой системы
+# Ограничения файловой системы. Python из uv (`uv python install`) ставить вне /home
+# (UV_PYTHON_INSTALL_DIR=/srv/archivebox/python), иначе .venv/bin/python не виден при ProtectHome=yes.
 ProtectSystem=strict
-ReadWritePaths=/srv/archivebox/data
+ReadWritePaths=/srv/archivebox/data /srv/archivebox/home
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Не включать RestrictNamespaces= (песочница Chrome создаёт user namespaces) и MemoryDenyWriteExecute= (JIT V8)
 
 [Install]
 WantedBy=multi-user.target

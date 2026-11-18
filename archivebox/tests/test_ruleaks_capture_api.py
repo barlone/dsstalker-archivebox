@@ -1,0 +1,192 @@
+"""RuLeaks: fork-specific guarantees of the capture service (docs/ARCHITECTURE.md §3, §5)."""
+
+import pytest
+from django.utils import timezone
+
+from .conftest import api_client_request, init_archive
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+LEAKING_PLUGINS = ("archivedotorg", "twocaptcha", "tlsnotary", "claudechrome", "claudecode", "opencode", "googledrive")
+
+
+@pytest.fixture
+def archivebox_db(initialized_archive):
+    from archivebox.tests.test_orm_helpers import use_archivebox_db
+
+    with use_archivebox_db(initialized_archive):
+        yield initialized_archive
+
+
+def test_capture_catalog_drops_forbidden_plugins_and_their_dependents():
+    from archivebox.plugins.discovery import get_capture_plugin_catalog, get_plugin_catalog, is_forbidden_plugin
+
+    full = get_plugin_catalog()
+    capture = get_capture_plugin_catalog()
+
+    for name in LEAKING_PLUGINS:
+        assert name in full
+        assert name not in capture
+    # claudecodecleanup / importers_browser require a forbidden plugin
+    for name, plugin in full.items():
+        if any(is_forbidden_plugin(dep) for dep in plugin.config.required_plugins):
+            assert name not in capture
+    # the base capture set stays available
+    for name in ("chrome", "title", "favicon", "headers", "redirects", "singlefile", "screenshot", "pdf", "chrome_mhtml", "hashes"):
+        assert name in capture
+
+
+def test_capture_hooks_never_include_forbidden_plugins_even_when_requested():
+    from archivebox.plugins.discovery import get_capture_plugin_catalog
+
+    for event_name in ("CrawlSetup", "Snapshot"):
+        hooks = get_capture_plugin_catalog().hooks(event_name, names=[*LEAKING_PLUGINS, "title"])
+        plugin_names = {plugin.name for plugin, _hook in hooks}
+        assert not plugin_names.intersection(LEAKING_PLUGINS)
+    snapshot_plugins = {plugin.name for plugin, _hook in get_capture_plugin_catalog().hooks("Snapshot", names=["title"])}
+    assert "title" in snapshot_plugins
+
+
+def test_explicit_crawl_plugin_list_cannot_enable_forbidden_plugin(archivebox_db):
+    from django.contrib.auth import get_user_model
+
+    from archivebox.config.common import ArchiveBoxConfig, get_config
+    from archivebox.crawls.models import Crawl
+
+    user = get_user_model().objects.create_superuser(username="ruleaks-forbidden", email="f@example.com", password="testpassword")
+    crawl = Crawl(
+        urls="https://example.com/ruleaks-forbidden",
+        created_by=user,
+        config={"PLUGINS": "archivedotorg,twocaptcha,title"},
+        status=Crawl.StatusChoices.QUEUED,
+        retry_at=timezone.now(),
+    )
+    crawl.save()
+
+    config = get_config(crawl=crawl, include_machine=False, base_config=ArchiveBoxConfig())
+    assert config.ARCHIVEDOTORG_ENABLED is False
+    assert config.TWOCAPTCHA_ENABLED is False
+    assert config.TITLE_ENABLED is True
+
+
+def test_default_and_explicit_enable_flags_cannot_turn_forbidden_plugin_on():
+    from archivebox.config.common import ArchiveBoxConfig
+
+    # twocaptcha is enabled by default upstream; archivedotorg is turned on explicitly here
+    config = ArchiveBoxConfig(ARCHIVEDOTORG_ENABLED=True)
+    assert config.ARCHIVEDOTORG_ENABLED is False
+    assert config.TWOCAPTCHA_ENABLED is False
+
+
+def test_api_cli_add_rejects_forbidden_plugins(client, tmp_path, api_headers):
+    from archivebox.crawls.models import Crawl
+
+    init_archive(tmp_path)
+    response = api_client_request(
+        client,
+        "post",
+        "/api/v1/cli/add",
+        payload={
+            "urls": ["https://example.com/ruleaks-forbidden-api"],
+            "depth": 0,
+            "plugins": "title,archivedotorg",
+            "index_only": True,
+        },
+        headers=api_headers,
+    )
+
+    assert response.status_code == 422, response.content
+    assert "archivedotorg" in response.content.decode()
+    assert not Crawl.objects.exists()
+
+
+def test_snapshot_api_reports_absolute_output_dir(client, api_admin_user, api_headers):
+    """RuLeaks: Следопыт reads capture files from disk; archive_path is a URL path, output_dir is the real one."""
+    from pathlib import Path
+
+    from archivebox.config.constants import CONSTANTS
+    from archivebox.core.models import Snapshot
+    from archivebox.crawls.models import Crawl
+
+    crawl = Crawl.objects.create(urls="https://example.com/ruleaks-output-dir", created_by=api_admin_user)
+    snapshot = Snapshot.objects.create(url="https://example.com/ruleaks-output-dir", crawl=crawl)
+
+    detail = client.get(f"/api/v1/core/snapshot/{snapshot.id}", **api_headers)
+    listing = client.get("/api/v1/core/snapshots", {"crawl_id": str(crawl.id)}, **api_headers)
+
+    assert detail.status_code == 200, detail.content
+    assert listing.status_code == 200, listing.content
+    output_dir = detail.json()["output_dir"]
+    assert listing.json()["items"][0]["output_dir"] == output_dir
+    assert output_dir == str(snapshot.output_dir)
+    assert Path(output_dir).is_absolute()
+    assert Path(output_dir).is_relative_to(CONSTANTS.ARCHIVE_DIR)
+    assert Path(output_dir).name == snapshot.id.hex
+
+
+def test_crawl_delete_removes_snapshot_files_crawl_dir_and_rows(client, api_admin_user, api_headers):
+    """RuLeaks: Следопыт deletes the whole crawl, so no target URL, files or logs stay on the server."""
+    from pathlib import Path
+
+    from archivebox.core.models import ArchiveResult, Snapshot
+    from archivebox.crawls.models import Crawl
+
+    url = "https://example.com/ruleaks-crawl-delete"
+    crawl = Crawl.objects.create(urls=url, created_by=api_admin_user)
+    snapshot = Snapshot.objects.create(url=url, crawl=crawl)
+    ArchiveResult.objects.create(snapshot=snapshot, plugin="title", status="succeeded")
+    snapshot_dir = Path(snapshot.output_dir)
+    crawl_dir = Path(crawl.output_dir)
+    (snapshot_dir / "title").mkdir(parents=True)
+    (snapshot_dir / "title" / "title.txt").write_text("captured", encoding="utf-8")
+    crawl_dir.mkdir(parents=True, exist_ok=True)
+    (crawl_dir / "crawl.log").write_text(url, encoding="utf-8")
+
+    response = client.delete(f"/api/v1/crawls/crawl/{crawl.id}", **api_headers)
+
+    assert response.status_code == 200, response.content
+    assert response.json()["deleted_snapshots"] == 1
+    assert not Crawl.objects.filter(id=crawl.id).exists()
+    assert not Snapshot.objects.filter(id=snapshot.id).exists()
+    assert not ArchiveResult.objects.filter(snapshot_id=snapshot.id).exists()
+    assert not snapshot_dir.exists()
+    assert not crawl_dir.exists()
+
+
+@pytest.mark.timeout(240)
+def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
+    """RuLeaks: with RULEAKS_API_ALLOWED_PLUGINS set, only WACZ/PDF and their helpers can be requested."""
+    from .conftest import cli_env, create_admin_and_token, get_free_port, live_api_request, start_archivebox_server, stop_archivebox_process
+    from archivebox.crawls.models import Crawl
+    from archivebox.tests.test_orm_helpers import use_archivebox_db
+
+    init_archive(tmp_path)
+    port = get_free_port()
+    env = cli_env(port=port, server=True, RULEAKS_API_ALLOWED_PLUGINS="chrome,archivewebpage,pdf,title")
+    token = create_admin_and_token(tmp_path)
+    server = start_archivebox_server(tmp_path, env=env, port=port, log_name="ruleaks-allowlist.log")
+    try:
+
+        def add(plugins: str):
+            return live_api_request(
+                port,
+                "post",
+                "/api/v1/cli/add",
+                api_token=token,
+                json={"urls": ["https://example.com/ruleaks-allowlist"], "plugins": plugins, "index_only": True},
+            )
+
+        singlefile = add("archivewebpage,singlefile")
+        empty = add("")
+        allowed = add("archivewebpage,PDF,title")
+    finally:
+        stop_archivebox_process(server)
+
+    assert singlefile.status_code == 422, singlefile.text
+    assert "singlefile" in singlefile.text
+    assert empty.status_code == 422, empty.text
+    assert "plugins is required" in empty.text
+    assert allowed.status_code == 200, allowed.text
+    with use_archivebox_db(tmp_path):
+        assert Crawl.objects.count() == 1
+        assert Crawl.objects.get().config["PLUGINS"] == "archivewebpage,PDF,title"

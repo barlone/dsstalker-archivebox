@@ -681,6 +681,8 @@ class SnapshotSchema(Schema):
     title: str | None
     timestamp: str
     archive_path: str
+    # RuLeaks: absolute filesystem path of the snapshot's files; archive_path above is a URL path, not a disk path
+    output_dir: str
     archive_size: int
     output_size: int
     num_archiveresults: int
@@ -689,6 +691,11 @@ class SnapshotSchema(Schema):
     @staticmethod
     def resolve_archive_path(obj):
         return obj.archive_path_from_db
+
+    @staticmethod
+    def resolve_output_dir(obj):
+        # DB fields only: Snapshot.output_dir probes the filesystem for rows below the current fs_version
+        return str(obj.get_storage_path_for_version(obj.fs_version))
 
     @staticmethod
     def resolve_persona(obj):

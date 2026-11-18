@@ -242,7 +242,7 @@ def test_plugin_selection_enabled_keys_are_derived_from_plugins_not_frozen_or_ba
     from archivebox.crawls.models import Crawl
     from archivebox.plugins.discovery import get_plugin_special_config
 
-    process_defaults = ArchiveBoxConfig(ARCHIVEDOTORG_ENABLED=False)
+    process_defaults = ArchiveBoxConfig(FAVICON_ENABLED=False)
     user = _user("frozen-config-enabled-admin")
     persona = _persona(user, name="Enabled Persona")
 
@@ -256,38 +256,38 @@ def test_plugin_selection_enabled_keys_are_derived_from_plugins_not_frozen_or_ba
     )
     env_default_crawl.save()
     base_default_config = get_config(crawl=env_default_crawl, include_machine=False, base_config=process_defaults)
-    assert base_default_config.ARCHIVEDOTORG_ENABLED is False
+    assert base_default_config.FAVICON_ENABLED is False
 
     crawl = Crawl(
         urls="https://example.com/enabled",
         persona=persona,
         created_by=user,
-        config={"PLUGINS": "archivedotorg", "ARCHIVEDOTORG_ENABLED": True, "DEFAULT_PERSONA": "Other"},
+        config={"PLUGINS": "favicon", "FAVICON_ENABLED": True, "DEFAULT_PERSONA": "Other"},
         status=Crawl.StatusChoices.QUEUED,
         retry_at=timezone.now(),
     )
     crawl.save()
 
-    assert crawl.config["PLUGINS"] == "archivedotorg"
-    assert "ARCHIVEDOTORG_ENABLED" not in crawl.config
+    assert crawl.config["PLUGINS"] == "favicon"
+    assert "FAVICON_ENABLED" not in crawl.config
     assert "DEFAULT_PERSONA" not in crawl.config
     runtime_config = get_config(crawl=crawl, include_machine=False, base_config=process_defaults)
-    assert runtime_config.ARCHIVEDOTORG_ENABLED is True
+    assert runtime_config.FAVICON_ENABLED is True
     assert runtime_config.WGET_ENABLED is False
-    assert get_plugin_special_config("archivedotorg", runtime_config)["enabled"] is True
+    assert get_plugin_special_config("favicon", runtime_config)["enabled"] is True
     assert get_plugin_special_config("wget", runtime_config)["enabled"] is False
 
     Crawl.objects.filter(id=crawl.id).update(
         config={
             **crawl.config,
-            "ARCHIVEDOTORG_ENABLED": False,
+            "FAVICON_ENABLED": False,
             "YTDLP_ENABLED": True,
             "WGET_ENABLED": True,
         },
     )
     crawl.refresh_from_db()
     stale_runtime_config = get_config(crawl=crawl, include_machine=False, base_config=process_defaults)
-    assert stale_runtime_config.ARCHIVEDOTORG_ENABLED is True
+    assert stale_runtime_config.FAVICON_ENABLED is True
     assert stale_runtime_config.YTDLP_ENABLED is False
     assert stale_runtime_config.WGET_ENABLED is False
 

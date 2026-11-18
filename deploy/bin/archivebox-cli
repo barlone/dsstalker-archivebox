@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# RuLeaks.ArchiveBox — ручные команды с тем же окружением, что у сервиса (docs/ARCHITECTURE.md §6).
+# Без него `archivebox init` / `update --migrate-only` не увидит ARCHIVEBOX_DATABASE_* и создаст SQLite.
+#   install -m 755 deploy/bin/archivebox-cli /usr/local/bin/
+#   archivebox-cli init --install
+#   archivebox-cli update --migrate-only
+#   archivebox-cli config --get PERMISSIONS
+set -euo pipefail
+
+APP_DIR=${ARCHIVEBOX_APP_DIR:-/srv/archivebox/app}
+DATA_DIR=${ARCHIVEBOX_DATA_DIR:-/srv/archivebox/data}
+ENV_FILE=${ARCHIVEBOX_ENV_FILE:-/srv/archivebox/archivebox.env}
+
+if [ "$(id -un)" != "archivebox" ]; then
+    exec sudo -u archivebox -- "$0" "$@"
+fi
+
+set -a
+# shellcheck disable=SC1090
+. "$ENV_FILE"
+set +a
+
+cd "$DATA_DIR"
+umask 0027
+exec "$APP_DIR/.venv/bin/archivebox" "$@"

@@ -1,17 +1,19 @@
 #!/usr/sbin/nft -f
 # RuLeaks.ArchiveBox — исходящий трафик пользователя archivebox (docs/ARCHITECTURE.md §6).
-# Chrome / wget / yt-dlp ходят только в публичный интернет; к LAN, метаданным и чужим локальным
+# Chrome и хуки плагинов ходят только в публичный интернет; к LAN, метаданным и чужим локальным
 # сервисам — нет. Значения в define заменить под конкретный LXC.
 #   install -m 644 deploy/nftables/archivebox-egress.nft /etc/nftables.d/
 #   include "/etc/nftables.d/*.nft" в /etc/nftables.conf; systemctl reload nftables
-# Проверка: sudo -u archivebox curl -m5 http://10.0.0.1/  → должно оборваться.
+# Проверка: sudo -u archivebox curl -m5 http://10.0.0.1/            → должно оборваться
+#           sudo -u archivebox curl -m5 http://<свой IP LXC>:<порт Следопыта>/ → должно оборваться
 
 define AB_USER = "archivebox"
 # сервер PostgreSQL в LAN
 define PG_HOST = 10.0.0.10
 # резолвер DNS (127.0.0.53 при systemd-resolved, иначе адрес в LAN)
 define DNS_HOST = 127.0.0.53
-# локальные сервисы, недоступные для archivebox: Следопыт, nginx, API самого ArchiveBox
+# локальные сервисы, недоступные для archivebox: nginx, Следопыт, API самого ArchiveBox — на любом
+# собственном адресе контейнера (loopback и внешние IP), TCP и UDP (QUIC)
 define LOCAL_DENY_PORTS = { 80, 443, 3001, 5797 }
 
 table inet archivebox_egress
@@ -20,25 +22,34 @@ delete table inet archivebox_egress
 table inet archivebox_egress {
     chain output {
         type filter hook output priority filter; policy accept;
+        # Остальной трафик (в т.ч. пакеты ядра без сокета — NDP, IGMP, MLD) этот фильтр не трогает
+        meta skuid $AB_USER jump archivebox_out
+    }
 
-        meta skuid != $AB_USER accept
+    chain archivebox_out {
+        # ответы на входящие соединения (Следопыт → API на 127.0.0.1)
         ct state established,related accept
 
         ip daddr $PG_HOST tcp dport 5432 accept
         ip daddr $DNS_HOST meta l4proto { tcp, udp } th dport 53 accept
 
-        # loopback нужен: Chrome управляется через CDP на случайном порту 127.0.0.1
-        ip daddr 127.0.0.0/8 tcp dport $LOCAL_DENY_PORTS drop
-        ip6 daddr ::1 tcp dport $LOCAL_DENY_PORTS drop
+        # свои адреса контейнера (`fib` — модули nft_fib_ipv4/ipv6 в ядре хоста, в Proxmox есть):
+        # запрет портов чужих сервисов; прочие порты loopback нужны —
+        # Chrome управляется через CDP на случайном порту 127.0.0.1
+        fib daddr type local meta l4proto { tcp, udp } th dport $LOCAL_DENY_PORTS drop
         ip daddr 127.0.0.0/8 accept
         ip6 daddr ::1 accept
+        # прочие собственные адреса (внешний IP LXC) — не нужны
+        fib daddr type local drop
 
         ip daddr {
             0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12,
-            192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4
+            192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+            203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
         } drop
         ip6 daddr {
-            ::/128, ::ffff:0:0/96, 64:ff9b::/96, fc00::/7, fe80::/10, ff00::/8
+            ::/128, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32,
+            2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, ff00::/8
         } drop
 
         # остальное — публичный интернет

@@ -5,8 +5,6 @@ Tests LDAP configuration, validation, and integration with Django.
 Per CLAUDE.md: NO MOCKS, NO SKIPS - all tests use real code paths.
 """
 
-from importlib.util import find_spec
-
 from archivebox.tests.conftest import run_archivebox_cmd
 
 
@@ -97,38 +95,7 @@ class TestLDAPIntegration:
         ldap_backends = [b for b in settings.AUTHENTICATION_BACKENDS if "ldap" in b.lower()]
         assert len(ldap_backends) == 0, "LDAP backend should not be present when LDAP_ENABLED=False"
 
-    def test_django_settings_with_ldap_enabled(self, initialized_archive):
-        """Test the real enabled LDAP settings path with installed libraries."""
-        assert find_spec("django_auth_ldap") is not None
-        assert find_spec("ldap") is not None
-
-        result = run_archivebox_cmd(
-            [
-                "manage",
-                "shell",
-                "-c",
-                (
-                    "from django.conf import settings; "
-                    "print('LDAP_BACKENDS=' + ','.join(settings.AUTHENTICATION_BACKENDS)); "
-                    "print('LDAP_SERVER_URI=' + settings.AUTH_LDAP_SERVER_URI)"
-                ),
-            ],
-            cwd=initialized_archive,
-            timeout=45,
-            env={
-                "LDAP_ENABLED": "True",
-                "LDAP_SERVER_URI": "ldap://ldap-test.localhost:389",
-                "LDAP_BIND_DN": "cn=admin,dc=example,dc=com",
-                "LDAP_BIND_PASSWORD": "password",
-                "LDAP_USER_BASE": "ou=users,dc=example,dc=com",
-            },
-            default_cli_env=True,
-            disable_extractors=True,
-        )
-
-        assert result.returncode == 0, result.stderr or result.stdout
-        assert "LDAP_BACKENDS=archivebox.ldap.auth.ArchiveBoxLDAPBackend," in result.stdout
-        assert "LDAP_SERVER_URI=ldap://ldap-test.localhost:389" in result.stdout
+    # RuLeaks: the enabled-LDAP settings test needs python-ldap/django-auth-ldap; the `ldap` extra was dropped
 
 
 class TestLDAPAuthBackend:

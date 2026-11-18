@@ -9,7 +9,7 @@ from django.http import HttpRequest
 
 from ninja import Router, Schema
 from ninja.errors import HttpError
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from archivebox.misc.util import ansi_to_html
 from archivebox.core.models import SnapshotQuerySet
@@ -79,6 +79,17 @@ class AddCommandSchema(Schema):
     overwrite: bool = False
     index_only: bool = False
 
+    @field_validator("plugins")
+    @classmethod
+    def reject_forbidden_plugins(cls, value: str) -> str:
+        # RuLeaks: the runner drops these anyway (plugins/discovery.py); reject them so the client sees why.
+        from archivebox.plugins.discovery import is_forbidden_plugin
+
+        forbidden = [name.strip() for name in value.split(",") if name.strip() and is_forbidden_plugin(name)]
+        if forbidden:
+            raise ValueError(f"Plugins not allowed in this deployment: {', '.join(forbidden)}")
+        return value
+
 
 class SnapshotFilterCommandSchema(Schema):
     after: float | None = 0
@@ -138,11 +149,28 @@ def snapshot_filter_kwargs(args: SnapshotFilterCommandSchema, *, default_filter_
     return kwargs
 
 
+def _check_api_allowed_plugins(plugins: str) -> None:
+    """RuLeaks: enforce RULEAKS_API_ALLOWED_PLUGINS (only WACZ, PDF and their helpers in this deployment)."""
+    from archivebox.config.common import get_config
+
+    allowed_setting = get_config(include_machine=False, resolve_plugins=False).RULEAKS_API_ALLOWED_PLUGINS
+    allowed = {name.strip().lower() for name in allowed_setting.split(",") if name.strip()}
+    if not allowed:
+        return
+    requested = [name.strip() for name in plugins.split(",") if name.strip()]
+    if not requested:
+        raise HttpError(422, f"plugins is required; allowed: {', '.join(sorted(allowed))}")
+    rejected = [name for name in requested if name.lower() not in allowed]
+    if rejected:
+        raise HttpError(422, f"Plugins not allowed in this deployment: {', '.join(rejected)}; allowed: {', '.join(sorted(allowed))}")
+
+
 @router.post("/add", response=CLICommandResponseSchema, summary="archivebox add [args] [urls]")
 def cli_add(request: HttpRequest, args: AddCommandSchema):
     from archivebox.cli.archivebox_add import add
     from archivebox.misc.util import validate_url
 
+    _check_api_allowed_plugins(args.plugins)
     config_overrides: dict[str, object] = {}
     if args.only_new is not None:
         config_overrides["ONLY_NEW"] = bool(args.only_new)
