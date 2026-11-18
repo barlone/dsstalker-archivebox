@@ -1,0 +1,44 @@
+# RuLeaks.ArchiveBox — сервис захвата страниц для Следопыта (docs/ARCHITECTURE.md §6).
+# Пример: проверить пути, лимиты и окружение под конкретный LXC.
+#   install -m 644 deploy/systemd/ruleaks-archivebox.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ruleaks-archivebox
+
+[Unit]
+Description=RuLeaks.ArchiveBox (page capture service for Foottracker)
+After=network-online.target nftables.service
+Wants=network-online.target
+# без фильтра исходящего трафика сервис не запускать
+Requires=nftables.service
+
+[Service]
+Type=simple
+User=archivebox
+Group=archivebox
+WorkingDirectory=/srv/archivebox/data
+# Секреты (ARCHIVEBOX_DATABASE_PASSWORD, PGSSLMODE …) — в файле с правами 600, не в репозитории
+EnvironmentFile=/srv/archivebox/archivebox.env
+Environment=ARCHIVEBOX_DATABASE_ENGINE=postgres
+ExecStart=/srv/archivebox/app/.venv/bin/archivebox server
+ExecReload=/bin/kill -s HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+UMask=0027
+
+# Ресурсы: Chrome не должен уронить весь LXC вместе со Следопытом
+MemoryHigh=3G
+MemoryMax=4G
+CPUQuota=200%
+TasksMax=512
+
+# Ограничения файловой системы
+ProtectSystem=strict
+ReadWritePaths=/srv/archivebox/data
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

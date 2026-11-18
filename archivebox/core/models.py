@@ -1,0 +1,4939 @@
+__package__ = "archivebox.core"
+
+import json
+import logging
+import os
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
+from urllib.parse import urlparse
+
+from django.conf import settings
+from django.contrib import admin
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db import IntegrityError, models, transaction
+from django.db.models import F, Q, QuerySet, Sum, Value
+from django.db.models.fields.json import KT
+from django.db.models.functions import Coalesce, Greatest
+from django.urls import reverse_lazy
+from django.utils import timezone
+from django.utils.functional import cached_property
+from django.utils.safestring import mark_safe
+from django.utils.text import slugify
+
+from archivebox.base_models.models import (
+    PagedQuerySet,
+    ModelWithConfig,
+    ModelWithDeleteAfter,
+    ModelWithHealthStats,
+    ModelWithNotes,
+    ModelWithOutputDir,
+    ModelWithUUID,
+    get_or_create_system_user_pk,
+)
+from archivebox.config import CONSTANTS
+from archivebox.config.common import get_config, rprint
+from archivebox.crawls.models import Crawl
+from archivebox.machine.models import Binary
+from archivebox.misc.system import atomic_write
+from archivebox.misc.util import (
+    domain as url_domain,
+)
+from archivebox.misc.util import (
+    equivalent_urls,
+    htmldecode,
+    iri_to_uri,
+    parse_date,
+    sanitize_html_text,
+    to_json,
+    ts_to_date_str,
+    validate_url,
+)
+from archivebox.plugins.discovery import (
+    get_plugin_icon,
+    get_plugin_name,
+    get_plugins,
+)
+from archivebox.uuid_compat import CompactUUIDField, compact_uuid, uuid7
+from archivebox.workers.models import ACTIVE_STATE_LEASE_SECONDS, RETRY_AT_MAX, ModelWithQueue
+
+if TYPE_CHECKING:
+    from archivebox.config.common import ArchiveBoxBaseConfig
+
+
+class SnapshotMigrationError(RuntimeError):
+    """Raised when a snapshot filesystem migration fails validation."""
+
+
+class UngroupedSubquery(models.Subquery):
+    """Scalar subquery that should not be copied into the outer GROUP BY."""
+
+    def get_group_by_cols(self):
+        return []
+
+
+class Tag(ModelWithUUID):
+    # Keep AutoField for compatibility with main branch migrations
+    # Don't use UUIDField here - requires complex FK transformation
+    id = models.AutoField(primary_key=True, serialize=False, verbose_name="ID")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        default=get_or_create_system_user_pk,
+        null=True,
+        related_name="tag_set",
+    )
+    created_at = models.DateTimeField(default=timezone.now, db_index=True, null=True)
+    modified_at = models.DateTimeField(auto_now=True)
+    name = models.CharField(unique=True, blank=False, max_length=100)
+
+    @classmethod
+    def get_or_create_by_name(cls, name: str, *, defaults: Mapping[str, Any] | None = None) -> tuple["Tag", bool]:
+        tag = cls.objects.filter(name__iexact=name).first()
+        if tag:
+            return tag, False
+        try:
+            return cls.objects.create(name=name, **(defaults or {})), True
+        except IntegrityError:
+            tag = cls.objects.filter(name__iexact=name).first()
+            if tag is None:
+                raise
+            return tag, False
+
+    snapshot_set: models.Manager["Snapshot"]
+
+    class Meta(ModelWithUUID.Meta):
+        app_label = "core"
+        verbose_name = "Tag"
+        verbose_name_plural = "Tags"
+
+    def __str__(self):
+        return self.name
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None or "name" in update_fields:
+            self.name = sanitize_html_text(self.name).strip()
+        super().save(*args, **kwargs)
+
+    @property
+    def slug(self) -> str:
+        """ASCII-safe slugified form of the tag name (derived, not stored)."""
+        return slugify(self.name or "") or "tag"
+
+    @property
+    def api_url(self) -> str:
+        return str(reverse_lazy("api-1:get_tag", args=[self.id]))
+
+    def to_json(self) -> dict:
+        """
+        Convert Tag model instance to a JSON-serializable dict.
+        """
+        from archivebox.config import VERSION
+
+        return {
+            "type": "Tag",
+            "schema_version": VERSION,
+            "id": str(self.id),
+            "name": self.name,
+        }
+
+    @staticmethod
+    def from_json(record: dict[str, Any], overrides: dict[str, Any] | None = None):
+        """
+        Create/update Tag from JSON dict.
+
+        Args:
+            record: JSON dict with 'name' field
+            overrides: Optional dict with 'snapshot' to auto-attach tag
+
+        Returns:
+            Tag instance or None
+        """
+        name = record.get("name")
+        if not name:
+            return None
+
+        tag, _ = Tag.get_or_create_by_name(name)
+
+        # Auto-attach to snapshot if in overrides
+        if overrides and "snapshot" in overrides and tag:
+            overrides["snapshot"].add_tag_ids([tag.pk])
+
+        return tag
+
+
+class SnapshotTag(models.Model):
+    id = models.AutoField(primary_key=True)
+    snapshot = models.ForeignKey("Snapshot", db_column="snapshot_id", on_delete=models.CASCADE, to_field="id")
+    tag = models.ForeignKey(Tag, db_column="tag_id", on_delete=models.CASCADE, to_field="id")
+
+    class Meta:
+        app_label = "core"
+        db_table = "core_snapshot_tags"
+        unique_together: ClassVar[list[tuple[str, str]]] = [("snapshot", "tag")]
+
+
+class SnapshotQuerySet(PagedQuerySet):
+    """Custom QuerySet for Snapshot model with export methods that persist through .filter() etc."""
+
+    def request_delete(self) -> int:
+        # Admin and API deletion share this durable command. Keep the row until
+        # the runner stops its writers and verifies removal from remote storage;
+        # RETRY_AT_MAX prevents capture scheduling while cleanup is pending.
+        return self.update(status=self.model.DELETING_STATE, retry_at=RETRY_AT_MAX, modified_at=timezone.now())
+
+    def delete(self):
+        # Finish the SELECT before filesystem work, so no read cursor or SQLite
+        # transaction is held while deleting remote archive payloads.
+        snapshots = list(self.select_related("crawl__created_by"))
+        total = 0
+        counts = {}
+        for snapshot in snapshots:
+            deleted, details = snapshot.delete(using=self.db)
+            total += deleted
+            for label, count in details.items():
+                counts[label] = counts.get(label, 0) + count
+        return total, counts
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        missing_crawl_ids = set()
+        from archivebox.core.permissions import PERMISSIONS_VALUES
+
+        for obj in objs:
+            if isinstance(obj, self.model):
+                config = dict(obj.config or {})
+                permission = str(config.get("PERMISSIONS") or "").strip().lower()
+                if permission not in PERMISSIONS_VALUES and obj.crawl_id:
+                    crawl = getattr(obj, "crawl", None)
+                    if not getattr(crawl, "permissions", None):
+                        missing_crawl_ids.add(str(obj.crawl_id))
+
+        crawl_permissions_by_id = {}
+        if missing_crawl_ids:
+            crawl_permissions_by_id = {
+                str(crawl_id): permissions
+                for crawl_id, permissions in Crawl.objects.filter(pk__in=missing_crawl_ids).values_list("pk", "permissions")
+            }
+
+        from archivebox.misc.db import truncate_overlong_charfields
+
+        for obj in objs:
+            if isinstance(obj, self.model):
+                obj.ensure_permissions_config(crawl_permissions=crawl_permissions_by_id.get(str(obj.crawl_id)))
+                # bulk_create bypasses pre_save, so clamp CharFields here too
+                # (e.g. page titles) to stay within postgres VARCHAR limits.
+                truncate_overlong_charfields(obj)
+        return super().bulk_create(objs, *args, **kwargs)
+
+    # =========================================================================
+    # Filtering Methods
+    # =========================================================================
+
+    FILTER_TYPES: ClassVar[dict[str, Any]] = {
+        "exact": lambda pattern: models.Q(url=pattern),
+        "substring": lambda pattern: models.Q(url__icontains=pattern),
+        "regex": lambda pattern: models.Q(url__iregex=pattern),
+        "domain": lambda pattern: (
+            models.Q(url__istartswith=f"http://{pattern}")
+            | models.Q(url__istartswith=f"https://{pattern}")
+            | models.Q(url__istartswith=f"ftp://{pattern}")
+        ),
+        "tag": lambda pattern: models.Q(tags__name=pattern),
+        "timestamp": lambda pattern: models.Q(timestamp=pattern),
+    }
+    FILTER_TYPE_CHOICES = tuple(FILTER_TYPES)
+    FILTER_ARG_KEYS = (
+        "after",
+        "before",
+        "filter_type",
+        "filter_patterns",
+        "status",
+        "url__icontains",
+        "url__istartswith",
+        "tag",
+        "crawl_id",
+        "limit",
+        "sort",
+        "search",
+    )
+    SPECIAL_FILTER_ARG_KEYS = frozenset({"filter_patterns", "filter_type", "query", "search", "tag", "before", "after", "limit", "sort"})
+
+    def filter_by_patterns(self, patterns: list[str], filter_type: str = "exact") -> "SnapshotQuerySet":
+        """Filter snapshots by URL patterns using specified filter type"""
+        from archivebox.misc.logging import stderr
+
+        q_filter = models.Q()
+        for pattern in patterns:
+            try:
+                q_filter = q_filter | self.FILTER_TYPES[filter_type](pattern)
+            except KeyError:
+                stderr()
+                stderr(f"[X] Got invalid pattern for --filter-type={filter_type}:", color="red")
+                stderr(f"    {pattern}")
+                raise SystemExit(2)
+        return self.filter(q_filter)
+
+    def search(self, **kwargs) -> "SnapshotQuerySet":
+
+        from archivebox.core.snapshot_status import filter_snapshots_by_status
+        from archivebox.search.query import apply_snapshot_search
+
+        queryset = self
+        filter_patterns = tuple(str(pattern) for pattern in kwargs.get("filter_patterns") or ())
+        filter_type = kwargs.get("filter_type") or "substring"
+        query = kwargs.get("query")
+        if isinstance(query, (list, tuple)):
+            query = " ".join(str(part) for part in query)
+        query = (query or (" ".join(filter_patterns) if kwargs.get("search") else "")).strip()
+
+        field_names = {field.name for field in self.model._meta.get_fields()}
+        field_names.update(field.attname for field in self.model._meta.fields)
+        field_filters = {
+            key: value
+            for key, value in kwargs.items()
+            if value is not None and key not in self.SPECIAL_FILTER_ARG_KEYS and key.split("__", 1)[0] in field_names
+        }
+        status = field_filters.pop("status", None)
+        queryset = filter_snapshots_by_status(queryset, status)
+        if field_filters:
+            queryset = queryset.filter(**field_filters)
+        if kwargs.get("tag"):
+            queryset = queryset.filter(tags__name__iexact=kwargs["tag"])
+        if kwargs.get("before") is not None:
+            queryset = queryset.filter(bookmarked_at__lt=datetime.fromtimestamp(float(kwargs["before"]), tz=UTC))
+        if kwargs.get("after") is not None:
+            queryset = queryset.filter(bookmarked_at__gt=datetime.fromtimestamp(float(kwargs["after"]), tz=UTC))
+
+        if query:
+            queryset = apply_snapshot_search(
+                queryset,
+                query,
+                search_mode=kwargs.get("search"),
+                ordering=("-created_at",) if not kwargs.get("sort") else None,
+                max_results=kwargs.get("limit"),
+                skip_backend_when_metadata_satisfies_limit=True,
+                include_metadata_for_forced_backend=True,
+            )
+        elif filter_patterns:
+            queryset = queryset.filter_by_patterns(list(filter_patterns), filter_type)
+
+        if kwargs.get("sort"):
+            queryset = queryset.order_by(kwargs["sort"])
+        elif not queryset.query.order_by:
+            queryset = queryset.order_by("-created_at")
+
+        limit = kwargs.get("limit")
+        if limit is not None and limit > 0:
+            queryset = queryset[:limit]
+
+        return queryset
+
+    # =========================================================================
+    # Export Methods
+    # =========================================================================
+
+    def to_json(self, with_headers: bool = False) -> str:
+        """Generate JSON index from snapshots"""
+        import sys
+        from datetime import datetime
+
+        from archivebox.config import VERSION
+
+        config = get_config()
+
+        MAIN_INDEX_HEADER = (
+            {
+                "info": "This is an index of site data archived by ArchiveBox: The self-hosted web archive.",
+                "schema": "archivebox.index.json",
+                "copyright_info": config.FOOTER_INFO,
+                "meta": {
+                    "project": "ArchiveBox",
+                    "version": VERSION,
+                    "git_sha": VERSION,
+                    "website": "https://ArchiveBox.io",
+                    "docs": "https://github.com/ArchiveBox/ArchiveBox/wiki",
+                    "source": "https://github.com/ArchiveBox/ArchiveBox",
+                    "issues": "https://github.com/ArchiveBox/ArchiveBox/issues",
+                    "dependencies": {},
+                },
+            }
+            if with_headers
+            else {}
+        )
+
+        snapshot_dicts = [s.to_dict(extended=True, static_export=True) for s in self.iterator(chunk_size=500)]
+
+        if with_headers:
+            output = {
+                **MAIN_INDEX_HEADER,
+                "num_links": len(snapshot_dicts),
+                "updated": datetime.now(UTC),
+                "last_run_cmd": sys.argv,
+                "links": snapshot_dicts,
+            }
+        else:
+            output = snapshot_dicts
+        return to_json(output, indent=4, sort_keys=True)
+
+    def to_csv(self, cols: list[str] | None = None, header: bool = True, separator: str = ",", ljust: int = 0) -> str:
+        """Generate CSV output from snapshots"""
+        cols = cols or ["timestamp", "is_archived", "url"]
+        header_str = separator.join(col.ljust(ljust) for col in cols) if header else ""
+        row_strs = (s.to_csv(cols=cols, ljust=ljust, separator=separator) for s in self.iterator(chunk_size=500))
+        return "\n".join((header_str, *row_strs))
+
+    def to_html(self, with_headers: bool = True) -> str:
+        """Generate main index HTML from snapshots"""
+        from datetime import datetime
+
+        from django.template.loader import render_to_string
+
+        from archivebox.config import VERSION
+        from archivebox.config.version import get_COMMIT_HASH
+        from archivebox.plugins.discovery import get_snapshot_role_names
+
+        config = get_config()
+
+        template = "static_index.html" if with_headers else "minimal_index.html"
+        snapshot_list = list(self.iterator(chunk_size=500))
+        list_icon_plugins = set(get_snapshot_role_names("list_icon"))
+        manifest_records = []
+        for snapshot in snapshot_list:
+            # Unarchived snapshots still need an export destination before discovery.
+            snapshot.output_dir.mkdir(parents=True, exist_ok=True)
+            # The list icon is part of the portable export too; an incomplete
+            # hash manifest must not hide a file that is still on disk.
+            outputs = snapshot.discover_outputs(include_filesystem_fallback=True, filesystem_index={})
+            snapshot._public_list_icon_paths = [
+                str(output.get("path") or "") for output in outputs if output.get("name") in list_icon_plugins
+            ]
+            snapshot.write_html_details()
+            if with_headers:
+                # Use the same portable schema as the JSON export. Rendering
+                # above has already populated result-count caches, archive_size
+                # reuses the sealed output_size field, and tags are prefetched.
+                manifest_records.append(snapshot.to_dict(extended=True, static_export=True))
+
+        if with_headers:
+            manifest = "".join(f"{to_json(record, indent=None, sort_keys=True)}\n" for record in manifest_records)
+            atomic_write(str(CONSTANTS.DATA_DIR / CONSTANTS.JSONL_INDEX_FILENAME), manifest)
+
+        return render_to_string(
+            template,
+            {
+                "version": VERSION,
+                "git_sha": get_COMMIT_HASH() or VERSION,
+                "num_links": str(len(snapshot_list)),
+                "date_updated": datetime.now(UTC).strftime("%Y-%m-%d"),
+                "time_updated": datetime.now(UTC).strftime("%Y-%m-%d %H:%M"),
+                "links": snapshot_list,
+                "FOOTER_INFO": config.FOOTER_INFO,
+                "STATIC_EXPORT": True,
+                "STATIC_EXPORT_DIR": CONSTANTS.DATA_DIR,
+            },
+        )
+
+
+class SnapshotManager(models.Manager.from_queryset(SnapshotQuerySet)):  # ty: ignore[unsupported-base]
+    """Manager for Snapshot model - uses SnapshotQuerySet for chainable methods"""
+
+    def filter(self, *args, **kwargs):
+        domain = kwargs.pop("domain", None)
+        qs = super().filter(*args, **kwargs)
+        if domain:
+            qs = qs.filter(url__icontains=f"://{domain}")
+        return qs
+
+    def get_queryset(self):
+        # Don't prefetch by default - it causes "too many open files" during bulk operations
+        # Views/templates can add .prefetch_related('tags', 'archiveresult_set') where needed
+        return super().get_queryset()
+
+    # =========================================================================
+    # Import Methods
+    # =========================================================================
+
+    def remove(self, atomic: bool = False) -> tuple:
+        """Remove snapshots from the database"""
+        from django.db import transaction
+
+        if atomic:
+            with transaction.atomic():
+                return self.get_queryset().delete()
+        return self.get_queryset().delete()
+
+
+class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelWithNotes, ModelWithHealthStats, ModelWithQueue):
+    BROWSER_EXTENSION_UPLOAD_HOOK_NAME = "on_Snapshot__archivebox_browser_extension_upload"
+    DELETING_STATE = "deleting"
+
+    id = CompactUUIDField(primary_key=True, default=uuid7, editable=False, unique=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    modified_at = models.DateTimeField(auto_now=True)
+
+    # Stored as a variable-length TextField so short URLs don't reserve space and very long
+    # URLs (up to MAX_URL_LENGTH chars, enforced in save()) are supported, while keeping a
+    # normal index so exact, prefix, and substring lookups all stay fast.
+    url = models.TextField(db_index=True)  # URLs can appear in multiple crawls
+    timestamp = models.CharField(max_length=32, unique=True, db_index=True, editable=False)
+    bookmarked_at = models.DateTimeField(default=timezone.now, db_index=True)
+    crawl: Crawl = models.ForeignKey(Crawl, on_delete=models.CASCADE, null=False, related_name="snapshot_set", db_index=True)  # type: ignore[assignment]
+    parent_snapshot = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="child_snapshots",
+        db_index=True,
+        help_text="Parent snapshot that discovered this URL (for recursive crawling)",
+    )
+
+    title = models.CharField(max_length=512, null=True, blank=True, db_index=True)
+    downloaded_at = models.DateTimeField(default=None, null=True, editable=False, db_index=True, blank=True)
+    depth = models.PositiveSmallIntegerField(default=0, db_index=True)  # 0 for root snapshot, 1+ for discovered URLs
+    fs_version = models.CharField(
+        max_length=10,
+        default="0.9.0",
+        db_index=True,
+        help_text='Filesystem version of this snapshot (e.g., "0.7.0", "0.8.0", "0.9.4").',
+    )
+    retry_at = ModelWithQueue.RetryAtField(default=timezone.now)
+    status = ModelWithQueue.StatusField(
+        choices=[*ModelWithQueue.StatusChoices.choices, (DELETING_STATE, "Deleting")],
+        default=ModelWithQueue.StatusChoices.QUEUED,
+    )
+    config = models.JSONField(default=dict, null=False, blank=False, editable=True)
+    permissions = models.GeneratedField(
+        expression=Coalesce(KT("config__PERMISSIONS"), Value("private"), output_field=models.CharField(max_length=16)),
+        output_field=models.CharField(max_length=16, null=False),
+        db_persist=True,
+        db_index=True,
+        editable=False,
+    )
+    output_size = models.BigIntegerField(
+        default=0,
+        db_index=True,
+        editable=False,
+        help_text="Total bytes of all ArchiveResult output files",
+    )
+    notes = models.TextField(blank=True, null=False, default="")
+    # output_dir is computed via @cached_property from fs_version and get_storage_path_for_version()
+
+    tags = models.ManyToManyField(Tag, blank=True, through=SnapshotTag, related_name="snapshot_set", through_fields=("snapshot", "tag"))
+
+    state_field_name = "status"
+    retry_at_field_name = "retry_at"
+    StatusChoices = ModelWithQueue.StatusChoices
+    INITIAL_STATE = StatusChoices.QUEUED
+    ACTIVE_STATE = StatusChoices.STARTED
+    FINAL_STATES = (StatusChoices.SEALED,)
+    FINAL_OR_ACTIVE_STATES = (*FINAL_STATES, ACTIVE_STATE)
+    active_state = StatusChoices.STARTED
+    delete_after_final_statuses = (StatusChoices.SEALED,)
+    RUNNABLE_STATES = (StatusChoices.QUEUED, StatusChoices.STARTED)
+    OPEN_STATES = (*RUNNABLE_STATES, StatusChoices.PAUSED)
+
+    crawl_id: uuid.UUID
+    parent_snapshot_id: uuid.UUID | None
+    _prefetched_objects_cache: dict[str, Any]
+    _imported_tag_names: list[str]
+
+    objects = SnapshotManager()
+    archiveresult_set: models.Manager["ArchiveResult"]
+
+    def add_tag_ids(self, tag_ids: Iterable[int | str]) -> None:
+        tag_ids = [tag_id for tag_id in dict.fromkeys(tag_ids) if tag_id]
+        for tag_id in tag_ids:
+            try:
+                SnapshotTag(snapshot_id=self.pk, tag_id=tag_id).save(force_insert=True)
+            except IntegrityError:
+                # Only the unique (snapshot, tag) conflict is idempotent. Do
+                # not hide foreign-key or other integrity failures.
+                if SnapshotTag.objects.filter(snapshot_id=self.pk, tag_id=tag_id).exists():
+                    continue
+                raise
+
+    def remove_tag_ids(self, tag_ids: Iterable[int | str]) -> int:
+        tag_ids = [tag_id for tag_id in dict.fromkeys(tag_ids) if tag_id]
+        if not tag_ids:
+            return 0
+        # QuerySet.delete() wraps even a fast through-table DELETE in atomic().
+        # SnapshotTag has no delete hooks or child rows, so issue the same
+        # idempotent DELETE as one autocommit statement.
+        return SnapshotTag.objects.filter(snapshot_id=self.pk, tag_id__in=tag_ids)._raw_delete(SnapshotTag.objects.db)
+
+    class Meta(
+        ModelWithDeleteAfter.Meta,
+        ModelWithOutputDir.Meta,
+        ModelWithConfig.Meta,
+        ModelWithNotes.Meta,
+        ModelWithHealthStats.Meta,
+        ModelWithQueue.Meta,
+    ):
+        app_label = "core"
+        verbose_name = "Snapshot"
+        verbose_name_plural = "Snapshots"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(fields=["-bookmarked_at", "-created_at"], name="snapshot_public_order_idx"),
+            models.Index(fields=["crawl", "status", "modified_at"], name="snapshot_progress_idx"),
+            # Cross-crawl incremental API polls must seek into their time window,
+            # not read every historical row with the requested status.
+            models.Index(fields=["status", "modified_at"], name="snapshot_status_modified_idx"),
+        ]
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            # Allow same URL in different crawls, but not duplicates within same crawl
+            models.UniqueConstraint(fields=["url", "crawl"], name="unique_url_per_crawl"),
+            # Global timestamp uniqueness for 1:1 symlink mapping
+            models.UniqueConstraint(fields=["timestamp"], name="unique_timestamp"),
+        ]
+
+    def __str__(self):
+        return f"[{self.id}] {self.url[:64]}"
+
+    def output_paths_for_delete(self) -> tuple[Path, ...]:
+        current = self.get_storage_path_for_version(self.fs_version)
+        paths = [Path(self.output_dir), current, CONSTANTS.ARCHIVE_DIR / self.timestamp]
+        if self.fs_version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            paths.append(current.with_name(str(uuid.UUID(str(self.id)))))
+        if self.crawl_id:
+            domain_dir = self.crawl.output_dir / CONSTANTS.SNAPSHOTS_DIR_NAME / self.extract_domain_from_url(self.url)
+            paths.extend((domain_dir / compact_uuid(self.id).hex, domain_dir / str(uuid.UUID(str(self.id)))))
+        return tuple(dict.fromkeys(paths))
+
+    def delete(self, using=None, keep_parents=False):
+        from django.db import connections
+
+        using = using or self._state.db or "default"
+        if connections[using].in_atomic_block:
+            raise RuntimeError("Snapshot filesystem deletion must run outside a database transaction")
+        type(self).objects.using(using).filter(pk=self.pk).request_delete()
+        self.status = self.DELETING_STATE
+        from archivebox.machine.models import Process
+
+        process_ids = self.archiveresult_set.filter(process__status=Process.StatusChoices.RUNNING).values_list("process_id", flat=True)
+        for process in list(Process.objects.using(using).filter(pk__in=process_ids)):
+            process.kill_tree()
+            if process.is_running:
+                raise OSError(f"Snapshot output writer is still running: {process.pk}")
+        paths = self.output_paths_for_delete()
+        self.delete_output_paths(paths)
+        # Cascaded ArchiveResults share this directory. Their normal post-commit
+        # cleanup would repeat filesystem work and update an already-deleted row.
+        self._output_files_deleted = True
+        return super().delete(using=using, keep_parents=keep_parents)
+
+    @classmethod
+    def delete_requested(cls, *, batch_size=100, drain: bool = False):
+        # Finish the bounded read before touching files: even an open SELECT
+        # cursor can hold a SQLite read lock for the duration of slow cleanup.
+        queryset = cls.objects.filter(status=cls.DELETING_STATE).select_related("crawl__created_by").order_by("pk")
+        # The daemon's existing filesystem job can drain successive pages.
+        # Keyset iteration advances past failed rows, attempting each only once.
+        pending = queryset.paged_iterator(chunk_size=batch_size) if drain else list(queryset[:batch_size])
+        for snapshot in pending:
+            try:
+                snapshot.delete()
+            except (OSError, ValueError):
+                logging.getLogger(__name__).exception("Snapshot %s file deletion failed; keeping its database row", snapshot.pk)
+
+    @classmethod
+    def crawl_count_subquery(cls, *, status: str | None = None, outer_ref: str = "pk") -> QuerySet:
+        """Return a scalar subquery counting Snapshots for one outer Crawl."""
+        qs = cls.objects.filter(crawl_id=models.OuterRef(outer_ref))
+        if status is not None:
+            qs = qs.filter(status=status)
+        return qs.order_by().values("crawl_id").annotate(count=models.Count("pk")).values("count")
+
+    @classmethod
+    def crawl_count_expr(cls, *, status: str | None = None, outer_ref: str = "pk"):
+        # Use scalar subqueries for sortable Crawl admin counters: SQLite can
+        # probe the (crawl_id, status, modified_at) index per Crawl row instead
+        # of joining/grouping all visible Snapshot rows.
+        return Coalesce(
+            models.Subquery(cls.crawl_count_subquery(status=status, outer_ref=outer_ref), output_field=models.IntegerField()),
+            models.Value(0),
+        )
+
+    @classmethod
+    def crawl_total_and_status_counts(cls, crawl_ids: Iterable[Any], *, status: str) -> dict[str, dict[str, int]]:
+        """Return total and status-filtered Snapshot counts keyed by Crawl ID."""
+        crawl_ids = list(crawl_ids)
+        if not crawl_ids:
+            return {}
+        return {
+            str(row["crawl_id"]): {
+                "total": row["total"],
+                "status": row["status_count"],
+            }
+            for row in cls.objects.filter(crawl_id__in=crawl_ids)
+            .values("crawl_id")
+            .annotate(
+                total=models.Count("pk"),
+                status_count=models.Count("pk", filter=Q(status=status)),
+            )
+        }
+
+    def update_and_requeue(self, **kwargs) -> bool:
+        """
+        Update this Snapshot through the shared retry_at ownership path.
+
+        Any non-final Snapshot work means the parent Crawl must also be visible
+        to the runner. Keep that invariant here so CLI/admin callers do not
+        hand-edit the parent Crawl state every time they retry a hook.
+        """
+        updated = super().update_and_requeue(**kwargs)
+        if not updated:
+            return False
+
+        next_status = kwargs.get("status", self.status)
+        if next_status not in (self.StatusChoices.QUEUED, self.StatusChoices.STARTED) or not self.crawl_id:
+            return True
+
+        crawl = self.crawl
+        crawl_status = crawl.StatusChoices.STARTED if crawl.status == crawl.StatusChoices.STARTED else crawl.StatusChoices.QUEUED
+        crawl.update_and_requeue(
+            status=crawl_status,
+            retry_at=kwargs.get("retry_at") or timezone.now(),
+        )
+        return True
+
+    def queue_for_extraction(self, *, when=None) -> bool:
+        """Queue this Snapshot for the runner using the normal state path."""
+        return self.update_and_requeue(
+            status=self.StatusChoices.QUEUED,
+            retry_at=when or timezone.now(),
+        )
+
+    def schedule_plugin_run(self, plugins: Iterable[str], *, when=None) -> bool:
+        """Persist one snapshot-scoped plugin request until abx-dl completes it."""
+        plugin_names = sorted({name.strip() for name in plugins if name.strip()})
+        if not plugin_names:
+            return False
+        retry_at = when or timezone.now()
+        for _attempt in range(8):
+            current = type(self).objects.select_related("crawl").get(pk=self.pk)
+            pending_plugins = {str(name).strip() for name in (current.config or {}).get("RETRY_PLUGINS", []) if str(name).strip()}
+            config = {**(current.config or {}), "RETRY_PLUGINS": sorted(pending_plugins | set(plugin_names))}
+            status = current.status if current.status == self.StatusChoices.SEALED else self.StatusChoices.QUEUED
+            updated = (
+                type(self)
+                .objects.filter(
+                    pk=self.pk,
+                    config=current.config,
+                    status=current.status,
+                    retry_at=current.retry_at,
+                )
+                .update(
+                    config=config,
+                    status=status,
+                    retry_at=retry_at,
+                    modified_at=timezone.now(),
+                )
+            )
+            if updated:
+                crawl = current.crawl
+                break
+        else:
+            raise RuntimeError(f"Snapshot {self.pk} changed repeatedly while scheduling plugins")
+
+        self.refresh_from_db()
+        if status in self.RUNNABLE_STATES and self.crawl_id:
+            crawl_status = crawl.StatusChoices.STARTED if crawl.status == crawl.StatusChoices.STARTED else crawl.StatusChoices.QUEUED
+            crawl.update_and_requeue(status=crawl_status, retry_at=retry_at)
+        return True
+
+    def pause(self, *, save: bool = True) -> bool:
+        return super().pause(save=save)
+
+    def resume(self, *, when: datetime | None = None, save: bool = True) -> bool:
+        return super().resume(when=when, save=save)
+
+    def restore_paused_scheduler_marker(self) -> None:
+        """
+        Restore the indefinite scheduler marker owned by the PAUSED lifecycle.
+        """
+        type(self).objects.filter(
+            pk=self.pk,
+            status=self.StatusChoices.PAUSED,
+        ).update(
+            retry_at=RETRY_AT_MAX,
+            modified_at=timezone.now(),
+        )
+        self.status = self.StatusChoices.PAUSED
+        self.retry_at = RETRY_AT_MAX
+
+    def reconcile_parent_lifecycle(self, *, lock_seconds: int = 60) -> bool | None:
+        """
+        Follow parent Crawl pause/seal state before any Snapshot work runs.
+
+        Crawl.pause()/cancel() only wake child rows. The runner claims each due
+        Snapshot and lets this method perform the actual child transition, so
+        cancellation stays fast and Snapshot cleanup still runs from the normal
+        lifecycle owner.
+        """
+        parent_status = Crawl.objects.filter(id=self.crawl_id).values_list("status", flat=True).first()
+        if parent_status == Crawl.StatusChoices.SEALED and self.status != self.StatusChoices.SEALED:
+            if not self.claim_processing_lock(lock_seconds=lock_seconds):
+                return False
+            self.refresh_from_db()
+            parent_status = Crawl.objects.filter(id=self.crawl_id).values_list("status", flat=True).first()
+            if parent_status == Crawl.StatusChoices.SEALED and self.status != self.StatusChoices.SEALED:
+                self.cancel()
+            return True
+
+        if parent_status == Crawl.StatusChoices.PAUSED and self.status not in (self.StatusChoices.PAUSED, self.StatusChoices.SEALED):
+            if not self.claim_processing_lock(lock_seconds=lock_seconds):
+                return False
+            self.refresh_from_db()
+            parent_status = Crawl.objects.filter(id=self.crawl_id).values_list("status", flat=True).first()
+            if parent_status == Crawl.StatusChoices.PAUSED and self.status not in (
+                self.StatusChoices.PAUSED,
+                self.StatusChoices.SEALED,
+            ):
+                self.pause()
+            return True
+
+        return None
+
+    def finalize_completed_upload_results(self) -> int:
+        now = timezone.now()
+        result_ids = []
+        upload_results = (
+            self.archiveresult_set.filter(
+                status=ArchiveResult.StatusChoices.QUEUED,
+                hook_name=self.BROWSER_EXTENSION_UPLOAD_HOOK_NAME,
+                output_size__gt=0,
+            )
+            .exclude(output_files={})
+            .only("id", "output_files")
+        )
+        for result in upload_results:
+            if ArchiveResult.output_files_upload_complete(result.output_files or {}):
+                result_ids.append(result.id)
+        if not result_ids:
+            return 0
+        # Browser-extension uploads are already-finished external writes. If the
+        # PATCH request saved files but omitted status, finalize only this
+        # Snapshot's complete uploads without scanning ArchiveResult globally.
+        return ArchiveResult.objects.filter(id__in=result_ids, status=ArchiveResult.StatusChoices.QUEUED).update(
+            status=ArchiveResult.StatusChoices.SUCCEEDED,
+            modified_at=now,
+        )
+
+    def start_processing(self) -> bool:
+        """Atomically move a claimed queued Snapshot into its active lease."""
+        owned_retry_at = self.retry_at
+        now = timezone.now()
+        lease_until = now + timedelta(seconds=ACTIVE_STATE_LEASE_SECONDS)
+        updated = (
+            type(self)
+            .objects.filter(
+                pk=self.pk,
+                retry_at=owned_retry_at,
+                status=self.StatusChoices.QUEUED,
+            )
+            .update(
+                status=self.StatusChoices.STARTED,
+                retry_at=lease_until,
+                modified_at=now,
+            )
+        )
+        self.refresh_from_db()
+        return updated == 1
+
+    def seal(self, *, modified_at: datetime | None = None) -> bool:
+        """Project a terminal snapshot state after its lifecycle has settled.
+
+        This method does not run cleanup. abx-dl owns that phase, including
+        failed attempts; its completion projector must remain a short DB write.
+        Putting filesystem work here either seals before that work finishes or
+        blocks unrelated hook result writes behind a slow archive mount.
+        A publisher supplies the date already written in its canonical record;
+        direct terminal transitions otherwise use the current time.
+        """
+        if self.status == self.StatusChoices.SEALED:
+            return True
+        now = modified_at or timezone.now()
+        updated = (
+            type(self)
+            .objects.filter(pk=self.pk, retry_at=self.retry_at, status__in=self.OPEN_STATES)
+            .update(status=self.StatusChoices.SEALED, retry_at=None, modified_at=Greatest("modified_at", now))
+        )
+        self.refresh_from_db()
+        if updated == 1:
+            # The atomic state projection bypasses Model.save()/post_save.
+            from signal_webhooks.handlers import webhook_handler
+
+            webhook_handler(instance=self, method="UPDATE")
+        return updated == 1
+
+    def advance_lifecycle(self) -> bool:
+        """Advance one explicit lifecycle step after the runner claims this row."""
+        if self.status == self.StatusChoices.PAUSED:
+            return False
+        if self.status == self.StatusChoices.QUEUED:
+            return bool(self.url) and self.start_processing()
+        # SnapshotCompletedEvent seals completed or explicitly aborted attempts;
+        # runner takeover preserves the active capture for its replacement.
+        # ArchiveResult projection state never drives Snapshot completion.
+        return False
+
+    def cancel(self) -> None:
+        if self.status != self.StatusChoices.SEALED:
+            # Explicit cancellation also accepts old, partially captured rows
+            # with no live downloader. Preserve their existing metadata cleanup
+            # before the seal; normal execution instead does this in abx-dl's
+            # cleanup phase. This removes stale archive metadata, not processes:
+            # only the downloader owns stopping its running hooks.
+            never_started = (
+                self.status == self.StatusChoices.QUEUED
+                and self.downloaded_at is None
+                and not self.output_size
+                and not self.archiveresult_set.exists()
+            )
+            # Untouched bulk queue entries have nothing to reconcile. In
+            # particular, cancellation must not stat/glob remote archive paths.
+            if not never_started:
+                self.finalize_output_metadata()
+            self.seal()
+
+    def get_delete_after_config_value(self):
+        from archivebox.config.common import resolve_delete_after_config_value
+
+        return resolve_delete_after_config_value(self.config, self.crawl.config)
+
+    @classmethod
+    def missing_delete_at_candidates(cls):
+        return (
+            cls.objects.filter(delete_at__isnull=True)
+            .filter(Q(config__has_key="DELETE_AFTER") | Q(crawl__config__has_key="DELETE_AFTER"))
+            .select_related("crawl")
+            .only("id", "created_at", "delete_at", "config", "crawl__config")
+        )
+
+    @classmethod
+    def is_archivebox_internal_url(cls, url: str, *, config: Mapping[str, Any] | Any | None = None) -> bool:
+        # Compare the host browsers and hooks actually connect to: IDNA folds
+        # fullwidth/Unicode spellings (ａｄｍｉｎ.…, １２７.０.０.１) to ASCII.
+        parsed = urlparse(iri_to_uri((url or "").strip()))
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+
+        from archivebox.core.routes_util import (
+            get_admin_host,
+            get_api_host,
+            get_base_host,
+            get_listen_host,
+            get_web_host,
+            split_host_port,
+        )
+
+        if config is None:
+            config = get_config()
+        host = parsed.hostname.lower().strip(".")
+        port = str(parsed.port) if parsed.port else None
+        protected_subdomains = {"admin", "web", "api"}
+        protected_hosts: set[tuple[str, str | None]] = set()
+        protected_roots: set[tuple[str, str | None]] = set()
+        protected_local_roots: set[tuple[str, str | None]] = set()
+        for host_value in (
+            get_listen_host(config=config),
+            get_base_host(config=config),
+            get_admin_host(config=config),
+            get_web_host(config=config),
+            get_api_host(config=config),
+        ):
+            if not host_value:
+                continue
+            protected_host, protected_port = split_host_port(host_value)
+            protected_host = protected_host.strip(".")
+            if not protected_host:
+                continue
+            protected_hosts.add((protected_host, protected_port))
+            if protected_host in {"", "0.0.0.0", "::", "127.0.0.1", "::1", "localhost"}:
+                for local_alias in ("127.0.0.1", "localhost"):
+                    protected_hosts.add((local_alias, protected_port))
+                protected_local_roots.add(("archivebox.localhost", protected_port))
+            elif protected_host == "archivebox.localhost":
+                protected_local_roots.add((protected_host, protected_port))
+            parts = protected_host.split(".", 1)
+            if len(parts) == 2 and (parts[0] in protected_subdomains or parts[0].startswith("snap-")):
+                protected_roots.add((parts[1], protected_port))
+            else:
+                protected_roots.add((protected_host, protected_port))
+
+        for protected_host, protected_port in protected_hosts:
+            if host == protected_host and (protected_port is None or port == protected_port):
+                return True
+
+        role_roots = protected_roots if config.USES_SUBDOMAIN_ROUTING else protected_local_roots
+        for protected_root, protected_port in role_roots:
+            if protected_port is not None and port != protected_port:
+                continue
+            if not protected_root or not host.endswith(f".{protected_root}"):
+                continue
+            subdomain = host[: -(len(protected_root) + 1)]
+            if subdomain in protected_subdomains or subdomain.startswith("snap-"):
+                return True
+
+        return False
+
+    @property
+    def created_by(self):
+        """Convenience property to access the user who created this snapshot via its crawl."""
+        return self.crawl.created_by
+
+    @property
+    def process_set(self):
+        """Get all Process objects related to this snapshot's ArchiveResults."""
+        from archivebox.machine.models import Process
+
+        return Process.objects.filter(archiveresult__snapshot_id=self.id)
+
+    @property
+    def binary_set(self):
+        """Get all Binary objects used by processes related to this snapshot."""
+
+        return Binary.objects.filter(process_set__archiveresult__snapshot_id=self.id).distinct()
+
+    def ensure_permissions_config(self, crawl_permissions: str | None = None) -> bool:
+        config = dict(self.config or {})
+        permission = str(config.get("PERMISSIONS") or "").strip().lower()
+        from archivebox.core.permissions import PERMISSIONS_PUBLIC, PERMISSIONS_VALUES, normalize_permissions
+
+        if permission not in PERMISSIONS_VALUES:
+            if self.crawl_id and not crawl_permissions:
+                crawl_permissions = Crawl.objects.filter(pk=self.crawl_id).values_list("permissions", flat=True).first()
+            config["PERMISSIONS"] = normalize_permissions(
+                crawl_permissions,
+                default=PERMISSIONS_PUBLIC,
+            )
+            self.config = config
+            return True
+        elif config.get("PERMISSIONS") != permission:
+            config["PERMISSIONS"] = permission
+            self.config = config
+            return True
+        return False
+
+    def validate_url_for_archiving(self, *, config: Mapping[str, Any] | Any | None = None) -> None:
+        try:
+            validate_url(self.url or "")
+        except ValueError as err:
+            raise ValidationError({"url": str(err)}) from err
+
+        if self.is_archivebox_internal_url(self.url, config=config):
+            raise ValidationError({"url": "ArchiveBox cannot archive its own admin, web, api, or snapshot URLs."})
+
+    def save(self, *args, **kwargs):
+        creating = self._state.adding
+        update_fields = kwargs.get("update_fields")
+        validate_url_field = self._state.adding or update_fields is None or "url" in update_fields
+        if self.ensure_permissions_config() and update_fields is not None:
+            kwargs["update_fields"] = tuple(dict.fromkeys([*update_fields, "config"]))
+
+        if validate_url_field:
+            self.validate_url_for_archiving()
+
+        if not self.bookmarked_at:
+            self.bookmarked_at = self.created_at or timezone.now()
+        if not self.timestamp:
+            self.timestamp = str(self.bookmarked_at.timestamp())
+
+        if self._state.adding or update_fields is None or "title" in update_fields:
+            self.title = self._normalize_title_candidate(self.title, snapshot_url=self.url or "") or None
+        if self._state.adding or update_fields is None or "notes" in update_fields:
+            self.notes = sanitize_html_text(self.notes)
+
+        if not creating:
+            super().save(*args, **kwargs)
+            return
+
+        # Copy defaults once, before callers can edit tags. A deferred callback
+        # would resurrect tags cleared later in the same creation transaction.
+        # Imported captures use their saved tags (even an empty set), not the
+        # source crawl's defaults, which may have changed since capture time.
+        tag_names = getattr(self, "_imported_tag_names", None)
+        if tag_names is None:
+            # Ordinary queue inserts stay in autocommit. Only filesystem
+            # recovery needs the atomic row/tag boundary below for resumability.
+            super().save(*args, **kwargs)
+            self.save_tags(self.crawl.current_tag_names())
+            return
+        # Commit the row and tags together so a resumed import never needs to
+        # union stale disk tags over user edits. All archive I/O happens outside
+        # this short transaction; ordinary status/title saves bypass it entirely.
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            self.save_tags(tag_names)
+        self.__dict__.pop("_imported_tag_names", None)
+
+    # =========================================================================
+    # Filesystem Migration Methods
+    # =========================================================================
+
+    @staticmethod
+    def _fs_current_version() -> str:
+        """Get current ArchiveBox filesystem layout version."""
+        return "0.9.5"
+
+    _FS_VERSION_MIGRATION_PATHS: ClassVar[dict[str, str]] = {
+        "0.7.0": "0.9.0",
+        "0.8.0": "0.9.0",
+        "0.8.5": "0.9.0",
+        "0.9.0": "0.9.4",
+        "0.9.1": "0.9.4",
+        "0.9.2": "0.9.4",
+        "0.9.3": "0.9.4",
+        # 0.9.5: 0.9.4-era imports could store a row under its hyphenated id.
+        # Bumping the layout lets lazy maintenance move those folders, so
+        # request handlers can trust the DB path for every 0.9.5 row.
+        "0.9.4": "0.9.5",
+    }
+
+    @property
+    def fs_migration_needed(self) -> bool:
+        """Check if snapshot needs filesystem migration"""
+        return self.fs_version != self._fs_current_version()
+
+    def _fs_next_version(self, version: str) -> str:
+        """Get the next declared version in the filesystem migration chain."""
+        return self._FS_VERSION_MIGRATION_PATHS.get(version, self._fs_current_version())
+
+    @staticmethod
+    def is_legacy_archive_dir(path: Path) -> bool:
+        """Return True for old-style archive/{timestamp} snapshot directories."""
+        if path.name in CONSTANTS.RESERVED_ARCHIVE_DIR_NAMES or path.name.startswith("."):
+            return False
+        try:
+            ts_int = int(float(path.name))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return 788918400 <= ts_int <= 2082758400
+
+    def migrate_filesystem_to_current_version(self, source_dir: Path | None = None, config: "ArchiveBoxBaseConfig | None" = None) -> None:
+        """
+        Copy legacy snapshot output into the current layout and safely remove the old tree.
+
+        The ordering is intentionally crash-safe:
+        1. Copy from the legacy directory into the new directory idempotently.
+        2. Verify the new directory has every old file.
+        3. Convert metadata in the new directory.
+        4. Remove the verified legacy source.
+        5. Persist fs_version last, so an interruption remains selected by the
+           indexed stale-version query and resumes naturally.
+
+        Re-running this method also reconciles a legacy timestamp directory
+        left behind when a machine stopped after the database commit but before
+        the on-commit cleanup callback ran.
+        """
+        current = self.fs_version
+        target = self._fs_current_version()
+        cleanup: tuple[Path, Path] | None = None
+
+        if current == "0.9.4" and target == "0.9.5" and source_dir is None:
+            # WHY: every row created before 0.9.5 takes this step lazily, usually
+            # against remote archive storage. A canonical folder costs one
+            # existence check (plus one for its crawl); only a real hyphenated
+            # folder is renamed, verified, and relinked. No index rescans, and
+            # result files are read only for rows whose DB metadata is missing.
+            cleanup = self._fs_migrate_from_0_9_4_to_0_9_5()
+            if cleanup:
+                old_dir, new_dir = cleanup
+                if not self._cleanup_old_migration_dir(old_dir, new_dir):
+                    raise SnapshotMigrationError(f"Could not clean up verified migration directory: {old_dir}")
+            self.hydrate_archiveresult_output_metadata(snapshot_dir=self.get_storage_path_for_version(target))
+            self.fs_version = target
+            if self.pk:
+                now = timezone.now()
+                type(self).objects.filter(pk=self.pk).update(fs_version=target, modified_at=now)
+                self.modified_at = now
+            if cleanup:
+                self.reconcile_filesystem_links()
+            return
+
+        runtime_config = config or get_config()
+
+        if current == target:
+            current_dir = self.get_storage_path_for_version(target)
+            legacy_dir = Path(source_dir) if source_dir else CONSTANTS.ARCHIVE_DIR / self.timestamp
+            cleanup = self._fs_migrate_legacy_to_0_9_0(source_dir=legacy_dir, target_dir=current_dir)
+            self.crawl.migrate_legacy_output_dir()
+            if current_dir.exists():
+                self.hydrate_archiveresult_output_metadata(snapshot_dir=current_dir)
+            if cleanup:
+                old_dir, new_dir = cleanup
+                if not self._cleanup_old_migration_dir(old_dir, new_dir):
+                    raise SnapshotMigrationError(f"Could not clean up verified migration directory: {old_dir}")
+            self.reconcile_filesystem_links()
+            return
+
+        while current != target:
+            next_ver = self._fs_next_version(current)
+            migrations = {
+                ("0.7.0", "0.9.0"): self._fs_migrate_from_0_7_0_to_0_9_0,
+                ("0.8.0", "0.9.0"): self._fs_migrate_from_0_8_0_to_0_9_0,
+                ("0.8.5", "0.9.0"): self._fs_migrate_from_0_8_0_to_0_9_0,
+                ("0.9.0", "0.9.4"): self._fs_migrate_from_0_9_0_to_0_9_4,
+                ("0.9.1", "0.9.4"): self._fs_migrate_from_0_9_0_to_0_9_4,
+                ("0.9.2", "0.9.4"): self._fs_migrate_from_0_9_0_to_0_9_4,
+                ("0.9.3", "0.9.4"): self._fs_migrate_from_0_9_0_to_0_9_4,
+                ("0.9.4", "0.9.5"): self._fs_migrate_from_0_9_4_to_0_9_5,
+            }
+
+            migration = migrations.get((current, next_ver))
+            if migration is None:
+                raise ValueError(f"No filesystem migration path from {current} to {next_ver}")
+            cleanup = migration(source_dir=source_dir, config=runtime_config) or cleanup
+
+            current = next_ver
+            self.fs_version = current
+            source_dir = None
+
+        target_dir = self.get_storage_path_for_version(target)
+        if target_dir.exists():
+            self.reconcile_with_index(output_dir=target_dir, update_existing_archive_results=False)
+            self.hydrate_archiveresult_output_metadata(snapshot_dir=target_dir)
+        if cleanup:
+            old_dir, new_dir = cleanup
+            if not self._cleanup_old_migration_dir(old_dir, new_dir):
+                raise SnapshotMigrationError(f"Could not clean up verified migration directory: {old_dir}")
+
+        if self.pk:
+            now = timezone.now()
+            type(self).objects.filter(pk=self.pk).update(fs_version=target, modified_at=now)
+            self.modified_at = now
+        self.reconcile_filesystem_links()
+
+    def _fs_migrate_from_0_7_0_to_0_9_0(self, source_dir: Path | None = None, config: "ArchiveBoxBaseConfig | None" = None):
+        return self._fs_migrate_legacy_to_0_9_0(source_dir=source_dir, config=config)
+
+    def _fs_migrate_from_0_8_0_to_0_9_0(self, source_dir: Path | None = None, config: "ArchiveBoxBaseConfig | None" = None):
+        return self._fs_migrate_legacy_to_0_9_0(source_dir=source_dir, config=config)
+
+    def _fs_migrate_from_0_9_0_to_0_9_4(self, source_dir: Path | None = None, config: "ArchiveBoxBaseConfig | None" = None):
+        runtime_config = config or get_config()
+        target_dir = self.get_storage_path_for_version("0.9.4")
+        cleanup = self._fs_migrate_legacy_to_0_9_0(source_dir=source_dir or self.output_dir, target_dir=target_dir, config=runtime_config)
+        self.crawl.migrate_legacy_output_dir()
+        return cleanup
+
+    def _fs_migrate_from_0_9_4_to_0_9_5(self, source_dir: Path | None = None, config: "ArchiveBoxBaseConfig | None" = None):
+        """Move a hyphenated snapshot folder and expose its crawl at the canonical path."""
+        target_dir = self.get_storage_path_for_version("0.9.5")
+        legacy_dir = Path(source_dir) if source_dir else target_dir.with_name(str(uuid.UUID(str(self.id))))
+        cleanup = None
+        # The single per-snapshot existence check; canonical rows stop here.
+        if source_dir is not None or legacy_dir.is_dir():
+            cleanup = self._fs_migrate_legacy_to_0_9_0(source_dir=legacy_dir, target_dir=target_dir, config=config)
+        self.crawl.migrate_legacy_output_dir()
+        return cleanup
+
+    def hydrate_archiveresult_output_metadata(self, snapshot_dir: Path | None = None) -> int:
+        """Populate missing ArchiveResult file metadata from existing outputs."""
+        hydrated = 0
+        # Files may live on slow remote storage: finish the bounded read before
+        # inspecting outputs or writing their metadata back to the database.
+        for result in self.archiveresult_set.filter(output_files={}).order_by("pk").paged_iterator():
+            hydrated += int(result.update_output_metadata_from_filesystem(snapshot_dir=snapshot_dir))
+        return hydrated
+
+    def _fs_migrate_legacy_to_0_9_0(
+        self,
+        source_dir: Path | None = None,
+        target_dir: Path | None = None,
+        config: "ArchiveBoxBaseConfig | None" = None,
+    ):
+        """
+        Migrate from flat to nested structure.
+
+        0.8.x: archive/{timestamp}/
+        0.9.x: archive/users/{user}/snapshots/YYYYMMDD/{domain}/{uuid}/
+        """
+        import filecmp
+        import shutil
+
+        old_dir = Path(source_dir) if source_dir else self.get_storage_path_for_version("0.8.0")
+        new_dir = Path(target_dir) if target_dir else self.get_storage_path_for_version("0.9.0")
+
+        if old_dir == new_dir:
+            self.convert_index_json_to_jsonl(output_dir=new_dir)
+            return None
+
+        if old_dir.is_symlink():
+            try:
+                points_to_target = new_dir.exists() and old_dir.resolve() == new_dir.resolve()
+            except OSError:
+                points_to_target = False
+            if not points_to_target:
+                raise SnapshotMigrationError(f"Legacy output symlink does not point to the expected target: {old_dir}")
+            self.convert_index_json_to_jsonl(output_dir=new_dir)
+            return (old_dir, new_dir)
+
+        if not old_dir.exists():
+            if new_dir.exists():
+                self.convert_index_json_to_jsonl(output_dir=new_dir)
+                return None
+            return None
+
+        if not new_dir.exists():
+            new_dir.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                old_dir.rename(new_dir)
+            except OSError:
+                pass
+            else:
+                self.convert_index_json_to_jsonl(output_dir=new_dir)
+                return (old_dir, new_dir)
+
+        def copy_file_without_overwriting(source: str, destination: str):
+            destination_path = Path(destination)
+            if os.path.lexists(destination_path):
+                if not destination_path.is_symlink() and destination_path.is_file() and filecmp.cmp(source, destination, shallow=False):
+                    return destination
+                raise SnapshotMigrationError(f"Migration would overwrite a different output: {destination_path}")
+            return shutil.copy2(source, destination)
+
+        # copytree preserves unknown directories and symlinks. Remove only
+        # already-copied identical symlinks so interrupted migrations can retry.
+        for source in old_dir.rglob("*"):
+            if not source.is_symlink():
+                continue
+            destination = new_dir / source.relative_to(old_dir)
+            if destination.is_symlink() and destination.readlink() == source.readlink():
+                destination.unlink()
+            elif os.path.lexists(destination):
+                raise SnapshotMigrationError(f"Migration would overwrite a different output: {destination}")
+
+        shutil.copytree(
+            old_dir,
+            new_dir,
+            copy_function=copy_file_without_overwriting,
+            dirs_exist_ok=True,
+            symlinks=True,
+        )
+
+        # Verify every source entry before the old tree is eligible for cleanup.
+        for source in old_dir.rglob("*"):
+            destination = new_dir / source.relative_to(old_dir)
+            if source.is_symlink():
+                copied = destination.is_symlink() and destination.readlink() == source.readlink()
+            elif source.is_dir():
+                copied = destination.is_dir() and not destination.is_symlink()
+            elif source.is_file():
+                copied = destination.is_file() and not destination.is_symlink() and filecmp.cmp(source, destination, shallow=False)
+            else:
+                raise SnapshotMigrationError(f"Migration cannot safely copy special output: {source}")
+            if not copied:
+                raise SnapshotMigrationError(f"Migration incomplete: {source.relative_to(old_dir)}")
+
+        # Convert index.json to index.jsonl in the new directory.
+        self.convert_index_json_to_jsonl(output_dir=new_dir)
+
+        return (old_dir, new_dir)
+
+    @staticmethod
+    def _migration_trees_match(old_dir: Path, new_dir: Path) -> bool:
+        """Verify every legacy entry exists unchanged at the destination."""
+        import filecmp
+
+        if old_dir.is_symlink():
+            try:
+                return new_dir.exists() and old_dir.resolve() == new_dir.resolve()
+            except OSError:
+                return False
+        if not old_dir.exists():
+            return True
+        if not new_dir.is_dir() or new_dir.is_symlink():
+            return False
+
+        for source in old_dir.rglob("*"):
+            destination = new_dir / source.relative_to(old_dir)
+            if source.is_symlink():
+                copied = destination.is_symlink() and destination.readlink() == source.readlink()
+            elif source.is_dir():
+                copied = destination.is_dir() and not destination.is_symlink()
+            elif source.is_file():
+                copied = destination.is_file() and not destination.is_symlink() and filecmp.cmp(source, destination, shallow=False)
+            else:
+                copied = False
+            if not copied:
+                return False
+        return True
+
+    def _cleanup_old_migration_dir(self, old_dir: Path, new_dir: Path) -> bool:
+        """Delete the old directory after its contents are verified at the new path."""
+        import logging
+        import shutil
+
+        from archivebox.config.permissions import SudoPermission
+
+        if not self._migration_trees_match(old_dir, new_dir):
+            logging.getLogger("archivebox.migration").warning(
+                f"Refusing to remove unverified migration directory {old_dir}",
+            )
+            return False
+
+        # Delete old directory
+        if old_dir.exists() and not old_dir.is_symlink():
+            try:
+                # Root-launched commands retain a saved root EUID after dropping
+                # privileges, which is needed for legacy trees owned by old UIDs.
+                with SudoPermission(uid=0, fallback=True):
+                    shutil.rmtree(old_dir)
+            except OSError as e:
+                logging.getLogger("archivebox.migration").warning(
+                    f"Could not remove old migration directory {old_dir}: {e}",
+                )
+                return False
+
+        # Older migration runs may already have left a timestamp projection.
+        if old_dir.is_symlink():
+            old_dir.unlink(missing_ok=True)
+        return True
+
+    # =========================================================================
+    # Path Calculation and Migration Helpers
+    # =========================================================================
+
+    @staticmethod
+    def extract_domain_from_url(url: str) -> str:
+        """
+        Extract domain from URL for 0.9.x path structure.
+        Uses full hostname with sanitized special chars.
+
+        Examples:
+            https://example.com:5797 → example.com_5797
+            https://sub.example.com → sub.example.com
+            file:///path → localhost
+            data:text/html → data
+        """
+        from urllib.parse import urlparse
+
+        try:
+            parsed = urlparse(url)
+
+            if parsed.scheme in ("http", "https"):
+                if parsed.port:
+                    return f"{parsed.hostname}_{parsed.port}".replace(":", "_")
+                return parsed.hostname or "unknown"
+            elif parsed.scheme == "file":
+                return "localhost"
+            elif parsed.scheme:
+                return parsed.scheme
+            else:
+                return "unknown"
+        except (TypeError, ValueError):
+            return "unknown"
+
+    def get_storage_path_for_version(self, version: str) -> Path:
+        """
+        Calculate storage path for specific filesystem version.
+        Centralizes path logic so it's reusable.
+
+        0.7.x/0.8.x: archive/{timestamp}
+        0.9.x: archive/users/{username}/snapshots/YYYYMMDD/{domain}/{uuid}/
+        """
+        if version in ("0.7.0", "0.8.0", "0.8.5"):
+            return CONSTANTS.ARCHIVE_DIR / self.timestamp
+
+        elif version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            username = self.created_by.username
+
+            date_base = self.bookmarked_at or self.created_at
+            date_str = date_base.strftime("%Y%m%d") if date_base else "unknown"
+
+            domain = self.extract_domain_from_url(self.url)
+
+            # WHY compact_uuid: rows built from disk imports carry a hyphenated str
+            # or uuid.UUID id until reloaded; the on-disk name must not depend on it.
+            return CONSTANTS.USERS_DIR / username / CONSTANTS.SNAPSHOTS_DIR_NAME / date_str / domain / compact_uuid(self.id).hex
+        else:
+            # Unknown version - use current
+            return self.get_storage_path_for_version(self._fs_current_version())
+
+    # =========================================================================
+    # Loading and Creation from Filesystem (Used by archivebox update ONLY)
+    # =========================================================================
+
+    @classmethod
+    def load_from_directory(cls, snapshot_dir: Path) -> Optional["Snapshot"]:
+        """
+        Load existing Snapshot from DB by reading index.jsonl or index.json.
+
+        Reads index file, extracts url+timestamp, queries DB.
+        Returns existing Snapshot or None if not found/invalid.
+        Does NOT create new snapshots.
+
+        ONLY used by: archivebox update (for orphan detection)
+        """
+        from archivebox.machine.models import Process
+
+        # Try index.jsonl first (new format), then index.json (legacy)
+        jsonl_path = snapshot_dir / CONSTANTS.JSONL_INDEX_FILENAME
+        json_path = snapshot_dir / CONSTANTS.JSON_INDEX_FILENAME
+
+        data = None
+        if jsonl_path.exists():
+            try:
+                records = Process.parse_records_from_text(jsonl_path.read_text())
+                for record in records:
+                    if record.get("type") == "Snapshot":
+                        data = record
+                        break
+            except OSError:
+                pass
+        if data is None and json_path.exists():
+            try:
+                with open(json_path) as f:
+                    data = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                pass
+
+        if not data:
+            timestamp = cls._select_best_timestamp(
+                index_timestamp=None,
+                folder_name=snapshot_dir.name,
+            )
+            if not timestamp:
+                return None
+            try:
+                return cls.objects.select_related("crawl__created_by").get(timestamp=timestamp)
+            except cls.DoesNotExist:
+                return None
+            except cls.MultipleObjectsReturned:
+                return cls.objects.select_related("crawl__created_by").filter(timestamp=timestamp).first()
+
+        url = data.get("url")
+        if not url:
+            timestamp = cls._select_best_timestamp(
+                index_timestamp=data.get("timestamp"),
+                folder_name=snapshot_dir.name,
+            )
+            if not timestamp:
+                return None
+            try:
+                return cls.objects.select_related("crawl__created_by").get(timestamp=timestamp)
+            except cls.DoesNotExist:
+                return None
+            except cls.MultipleObjectsReturned:
+                return cls.objects.select_related("crawl__created_by").filter(timestamp=timestamp).first()
+
+        # Get timestamp - prefer index file, fallback to folder name
+        timestamp = cls._select_best_timestamp(
+            index_timestamp=data.get("timestamp"),
+            folder_name=snapshot_dir.name,
+        )
+        folder_timestamp = cls._select_best_timestamp(
+            index_timestamp=None,
+            folder_name=snapshot_dir.name,
+        )
+
+        if not timestamp:
+            return None
+
+        # Look up existing (try exact match first, then fuzzy match for truncated timestamps)
+        try:
+            snapshot = cls.objects.select_related("crawl__created_by").get(url=url, timestamp=timestamp)
+            if data.get("id") and uuid.UUID(str(data["id"])) != snapshot.pk:
+                raise ValueError("existing snapshot has a different UUID for this URL and timestamp")
+            return snapshot
+        except cls.DoesNotExist:
+            # Try fuzzy match - index.json may have truncated timestamp
+            # e.g., index has "1767000340" but DB has "1767000340.624737"
+            # Do not fuzzy-match when the legacy folder name itself is a valid
+            # timestamp; distinct dirs like 1508259732 and 1508259732.0 must
+            # remain distinct snapshots.
+            if not folder_timestamp or timestamp != folder_timestamp:
+                candidates = cls.objects.select_related("crawl__created_by").filter(url=url, timestamp__startswith=timestamp)
+                if candidates.count() == 1:
+                    snapshot = candidates.first()
+                    if snapshot is None:
+                        return None
+                    return snapshot
+                elif candidates.count() > 1:
+                    return candidates.first()
+            return None
+        except cls.MultipleObjectsReturned:
+            # Should not happen with unique constraint
+            return cls.objects.select_related("crawl__created_by").filter(url=url, timestamp=timestamp).first()
+
+    @classmethod
+    def create_from_directory(cls, snapshot_dir: Path, *, crawl=None, preserve_identity: bool = False) -> Optional["Snapshot"]:
+        """
+        Create new Snapshot from orphaned directory.
+
+        Validates timestamp, ensures uniqueness.
+        Returns new UNSAVED Snapshot or None if invalid.
+
+        ONLY used by: archivebox update (for orphan import)
+        """
+        from archivebox.machine.models import Process
+
+        # Try index.jsonl first (new format), then index.json (legacy)
+        jsonl_path = snapshot_dir / CONSTANTS.JSONL_INDEX_FILENAME
+        json_path = snapshot_dir / CONSTANTS.JSON_INDEX_FILENAME
+
+        data = None
+        if jsonl_path.exists():
+            try:
+                records = Process.parse_records_from_text(jsonl_path.read_text())
+                for record in records:
+                    if record.get("type") == "Snapshot":
+                        data = record
+                        break
+            except OSError:
+                pass
+        if data is None and json_path.exists():
+            try:
+                with open(json_path) as f:
+                    data = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                pass
+
+        if not data or not data.get("url"):
+            archive_org_path = snapshot_dir / "archive.org.txt"
+            try:
+                archived_url = archive_org_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0].strip()
+            except (IndexError, OSError):
+                archived_url = ""
+
+            if archived_url.startswith(("http://", "https://")):
+                if "://web.archive.org/web/" in archived_url and "/web/" in archived_url:
+                    archive_target = archived_url.split("/web/", 1)[1].split("/", 1)
+                    if len(archive_target) == 2:
+                        candidate = archive_target[1]
+                        if not candidate.startswith(("http://", "https://")) and "/" in candidate:
+                            candidate = candidate.split("/", 1)[1]
+                        if candidate.startswith(("http://", "https://")):
+                            archived_url = candidate
+
+                data = {
+                    "url": archived_url,
+                    "timestamp": snapshot_dir.name,
+                    "title": "",
+                }
+
+        if not data:
+            return None
+
+        url = data.get("url")
+        if not url:
+            return None
+
+        # Get and validate timestamp
+        timestamp = cls._select_best_timestamp(
+            index_timestamp=data.get("timestamp"),
+            folder_name=snapshot_dir.name,
+        )
+
+        if not timestamp:
+            return None
+
+        # A copied capture retains its identity; a collision needs resolution,
+        # not a newly issued timestamp that disguises it as another capture.
+        if cls.objects.filter(timestamp=timestamp).exists():
+            raise ValueError("timestamp belongs to another snapshot")
+
+        # Detect version
+        fs_version = cls._detect_fs_version_from_index(data)
+
+        catchall_crawl = crawl
+        if catchall_crawl is None:
+            system_user_id = get_or_create_system_user_pk()
+            catchall_crawl, _ = Crawl.objects.get_or_create(
+                label="[migration] orphaned snapshots",
+                defaults={"urls": f"# Orphaned snapshot: {url}", "max_depth": 0, "created_by_id": system_user_id},
+            )
+        if not preserve_identity and cls.objects.filter(crawl=catchall_crawl, url=url).exists():
+            catchall_crawl = Crawl.objects.create(
+                label=f"[migration] orphaned snapshot {timestamp}",
+                urls=url,
+                max_depth=0,
+                created_by_id=catchall_crawl.created_by_id,
+            )
+
+        snapshot_kwargs = {
+            "url": url,
+            "timestamp": timestamp,
+            "title": data.get("title", ""),
+            "fs_version": fs_version,
+            "crawl": catchall_crawl,
+        }
+        if data.get("id"):
+            snapshot_kwargs["id"] = data["id"]
+        if preserve_identity:
+            snapshot_kwargs.update({key: data[key] for key in ("id", "depth", "config", "notes") if key in data})
+        if data.get("downloaded_at"):
+            snapshot_kwargs["downloaded_at"] = parse_date(data["downloaded_at"])
+        try:
+            bookmarked_at = parse_date(data.get("bookmarked_at") or timestamp)
+        except (TypeError, ValueError, OSError):
+            bookmarked_at = None
+        try:
+            created_at = parse_date(data.get("created_at"))
+        except (TypeError, ValueError, OSError):
+            created_at = None
+        if bookmarked_at:
+            snapshot_kwargs["bookmarked_at"] = bookmarked_at
+        if created_at:
+            snapshot_kwargs["created_at"] = created_at
+
+        snapshot = cls(**snapshot_kwargs)
+        snapshot._imported_tag_names = Crawl.parse_tag_names(data.get("tags") or "")
+        snapshot._imported_dates = {key: parse_date(data[key]) for key in ("created_at", "modified_at") if data.get(key)}
+        return snapshot
+
+    @staticmethod
+    def _select_best_timestamp(index_timestamp: object | None, folder_name: str) -> str | None:
+        """
+        Select best timestamp from index.json vs folder name.
+
+        Validates range (1995-2035). When a valid legacy folder name is
+        available it is the stable filesystem identity, so preserve it over
+        normalized variants like "1508259732.0" found in old index files.
+        """
+
+        def is_valid_timestamp(ts: object | None) -> bool:
+            if not isinstance(ts, (str, int, float)):
+                return False
+            try:
+                ts_int = int(float(ts))
+                # 1995-01-01 to 2035-12-31
+                return 788918400 <= ts_int <= 2082758400
+            except (TypeError, ValueError, OverflowError):
+                return False
+
+        index_valid = is_valid_timestamp(index_timestamp) if index_timestamp else False
+        folder_valid = is_valid_timestamp(folder_name)
+
+        if folder_valid:
+            return str(folder_name).strip()
+        if index_valid and index_timestamp is not None:
+            return str(index_timestamp).strip()
+        return None
+
+    @classmethod
+    def _ensure_unique_timestamp(cls, url: str, timestamp: str) -> str:
+        """
+        Ensure timestamp is globally unique.
+        If there is a collision, add a tiny fractional suffix until unique.
+        """
+        candidate = str(timestamp)
+        base = float(timestamp)
+        suffix = 0
+        while cls.objects.filter(timestamp=candidate).exists():
+            suffix += 1
+            candidate = f"{base + (suffix / 1_000_000):.6f}".rstrip("0").rstrip(".")
+        return candidate
+
+    @staticmethod
+    def _detect_fs_version_from_index(data: dict) -> str:
+        """
+        Detect fs_version from index.json structure.
+
+        - Has fs_version field: use it
+        - Has history dict: 0.7.0
+        - Has archive_results list: 0.8.0
+        - Default: 0.7.0
+        """
+        if "fs_version" in data:
+            return data["fs_version"]
+        if "history" in data and "archive_results" not in data:
+            return "0.7.0"
+        if "archive_results" in data:
+            return "0.8.0"
+        return "0.7.0"
+
+    # =========================================================================
+    # Index.json Reconciliation
+    # =========================================================================
+
+    def reconcile_with_index(self, output_dir: Path | None = None, update_existing_archive_results: bool = True):
+        """
+        Merge index.json/index.jsonl with DB. DB is source of truth.
+
+        - Title: longest non-URL
+        - Tags: preserve DB edits (imported atomically when the row is created)
+        - ArchiveResults: keep both (by plugin+start_ts)
+
+        Converts index.json to index.jsonl if needed, then writes back in JSONL format.
+
+        Used by: archivebox update (to sync index with DB)
+        """
+        import json
+
+        # Try to convert index.json to index.jsonl first
+        output_dir = Path(output_dir) if output_dir is not None else Path(self.output_dir)
+        self.convert_index_json_to_jsonl(output_dir=output_dir)
+
+        # Check for index.jsonl (preferred) or index.json (legacy)
+        jsonl_path = output_dir / CONSTANTS.JSONL_INDEX_FILENAME
+        json_path = output_dir / CONSTANTS.JSON_INDEX_FILENAME
+
+        index_data = {}
+
+        if jsonl_path.exists():
+            # Read from JSONL format
+            jsonl_data = self.read_index_jsonl(output_dir=output_dir)
+            if jsonl_data["snapshot"]:
+                index_data = jsonl_data["snapshot"]
+                # Convert archive_results list to expected format
+                index_data["archive_results"] = jsonl_data["archive_results"]
+        elif json_path.exists():
+            # Fallback to legacy JSON format
+            try:
+                with open(json_path) as f:
+                    index_data = json.load(f)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                pass
+
+        # Merge title
+        self._merge_title_from_index(index_data)
+
+        # Index files are projections, not subsequent tag-edit commands. In
+        # particular, an empty DB tag set may mean the user deliberately cleared
+        # it. Only initial directory import is allowed to restore tags from disk.
+
+        # Merge ArchiveResults
+        self._merge_archive_results_from_index(index_data, update_existing=update_existing_archive_results)
+        if not self._normalize_title_candidate(self.title, snapshot_url=self.url):
+            title_results = (
+                self.archiveresult_set.filter(
+                    plugin="title",
+                    status=ArchiveResult.StatusChoices.SUCCEEDED,
+                )
+                .exclude(output_str="")
+                .order_by("-start_ts", "-end_ts", "-created_at")
+            )
+            for title_result in title_results.only("output_str"):
+                result_title = self._normalize_title_candidate(title_result.output_str, snapshot_url=self.url)
+                if result_title:
+                    self.title = result_title
+                    break
+
+        # Write back in JSONL format
+        self.write_index_jsonl(output_dir=output_dir)
+
+    def reconcile_with_index_json(self, output_dir: Path | None = None, update_existing_archive_results: bool = True):
+        """Deprecated: use reconcile_with_index() instead."""
+        return self.reconcile_with_index(output_dir=output_dir, update_existing_archive_results=update_existing_archive_results)
+
+    def _merge_title_from_index(self, index_data: dict):
+        """Merge title - prefer longest non-URL title."""
+        index_title = self._normalize_title_candidate(index_data.get("title"), snapshot_url=self.url)
+        db_title = self._normalize_title_candidate(self.title, snapshot_url=self.url)
+
+        candidates = [t for t in [index_title, db_title] if t]
+        if candidates:
+            best_title = max(candidates, key=len)
+            if self.title != best_title:
+                self.title = best_title
+        elif self.title:
+            self.title = None
+
+    def _merge_archive_results_from_index(self, index_data: dict, update_existing: bool = True):
+        """Merge ArchiveResults one row per hook; retries update the existing row."""
+        existing = {(ar.plugin, ar.hook_name): ar for ar in ArchiveResult.objects.filter(snapshot=self)}
+        if update_existing:
+            for archiveresult in existing.values():
+                normalized_status = ArchiveResult.normalize_status(archiveresult.status)
+                if archiveresult.status != normalized_status:
+                    archiveresult.status = normalized_status
+                    archiveresult.save(update_fields=["status", "modified_at"])
+
+        # Handle 0.8.x format (archive_results list)
+        for result_data in index_data.get("archive_results", []):
+            self._create_archive_result_if_missing(result_data, existing, update_existing=update_existing)
+
+        # Handle 0.7.x format (history dict)
+        if "history" in index_data and isinstance(index_data["history"], dict):
+            for plugin, result_list in index_data["history"].items():
+                if isinstance(result_list, list):
+                    for result_data in result_list:
+                        # Support both old 'extractor' and new 'plugin' keys for backwards compat
+                        result_data["plugin"] = result_data.get("plugin") or result_data.get("extractor") or plugin
+                        self._create_archive_result_if_missing(result_data, existing, update_existing=update_existing)
+
+    def _create_archive_result_if_missing(
+        self,
+        result_data: dict,
+        existing: dict,
+        update_existing: bool = True,
+        preserve_identity: bool = False,
+    ):
+        """Create ArchiveResult if not already in DB."""
+        from dateutil import parser
+        from django.db import transaction
+
+        from archivebox.machine.models import Machine, Process
+
+        # Support both old 'extractor' and new 'plugin' keys for backwards compat
+        plugin = (result_data.get("plugin") or result_data.get("extractor", ""))[:32]
+        if not plugin:
+            return
+
+        start_ts = None
+        if result_data.get("start_ts"):
+            try:
+                start_ts = parser.parse(result_data["start_ts"])
+                if start_ts and timezone.is_naive(start_ts):
+                    start_ts = timezone.make_aware(start_ts, timezone.get_current_timezone())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        end_ts = None
+        if result_data.get("end_ts"):
+            try:
+                end_ts = parser.parse(result_data["end_ts"])
+                if end_ts and timezone.is_naive(end_ts):
+                    end_ts = timezone.make_aware(end_ts, timezone.get_current_timezone())
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        # Support both 'output' (legacy) and 'output_str' (new JSONL) field names
+        output_str = result_data.get("output_str") or result_data.get("output", "")
+        status = ArchiveResult.normalize_status(result_data.get("status") or ArchiveResult.StatusChoices.FAILED)
+        process = None
+        cmd = result_data.get("cmd") or []
+        # Old extractors recorded descriptions such as fetch_page_title(...) as
+        # strings. Preserve them verbatim: they are not shell command lines.
+        if isinstance(cmd, str):
+            cmd = [cmd]
+        pwd = result_data.get("pwd") or ""
+        output_files = ArchiveResult._normalize_output_files(result_data.get("output_files"))
+        output_size = ArchiveResult._coerce_output_file_size(result_data.get("output_size"))
+        output_json = result_data.get("output_json")
+        output_mimetypes = result_data.get("output_mimetypes", "")
+
+        hook_name = result_data.get("hook_name", "")
+        preserve_identity = preserve_identity or bool(result_data.get("id"))
+        existing_result = existing.get((plugin, hook_name))
+        if existing_result:
+            if not update_existing:
+                return
+
+            update_fields = []
+            if existing_result.status != status:
+                existing_result.status = status
+                update_fields.append("status")
+            if output_str and existing_result.output_str != output_str:
+                existing_result.output_str = output_str
+                update_fields.append("output_str")
+            if output_json and existing_result.output_json != output_json:
+                existing_result.output_json = output_json
+                update_fields.append("output_json")
+            if output_files and existing_result.output_files != output_files:
+                existing_result.output_files = output_files
+                update_fields.append("output_files")
+            if "output_size" in result_data and existing_result.output_size != output_size:
+                existing_result.output_size = output_size
+                update_fields.append("output_size")
+            if output_mimetypes and existing_result.output_mimetypes != output_mimetypes:
+                existing_result.output_mimetypes = output_mimetypes
+                update_fields.append("output_mimetypes")
+            if start_ts and existing_result.start_ts != start_ts:
+                existing_result.start_ts = start_ts
+                update_fields.append("start_ts")
+            if end_ts and existing_result.end_ts != end_ts:
+                existing_result.end_ts = end_ts
+                update_fields.append("end_ts")
+            if update_fields:
+                existing_result.save(update_fields=[*update_fields, "modified_at"])
+            return
+
+        if plugin.startswith("search_backend_"):
+            # A source collection's search index is not part of the capture.
+            # Keep the hook pending until the destination runs --index-only.
+            status = ArchiveResult.StatusChoices.QUEUED
+
+        # Machine.current() can probe the host and sanitize config. Do that before
+        # atomic() so the transaction below only covers the two related row writes.
+        machine = Machine.current() if (cmd or pwd) and not preserve_identity else None
+        with transaction.atomic():
+            if machine is not None:
+                process = Process.objects.create(
+                    machine=machine,
+                    process_type=Process.TypeChoices.HOOK,
+                    worker_type="archiveresult",
+                    cmd=cmd,
+                    pwd=pwd,
+                    status=Process.StatusChoices.EXITED,
+                    exit_code=0 if status in ("succeeded", "skipped", "noresults") else 1,
+                    started_at=start_ts,
+                    ended_at=end_ts,
+                )
+
+            archiveresult = ArchiveResult.objects.create(
+                **({"id": result_data["id"]} if preserve_identity else {}),
+                snapshot=self,
+                plugin=plugin,
+                hook_name=hook_name,
+                status=status,
+                output_str=output_str,
+                output_json=output_json,
+                output_files=output_files,
+                output_size=output_size,
+                output_mimetypes=output_mimetypes,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                process=process,
+            )
+        # Filesystem hydration must stay outside the insert transaction. Restore
+        # historical dates afterward so deriving missing sizes cannot redate it.
+        dates = {key: parse_date(result_data[key]) for key in ("created_at", "modified_at") if result_data.get(key)}
+        if dates:
+            if not archiveresult.output_files:
+                archiveresult.update_output_metadata_from_filesystem()
+            ArchiveResult.objects.filter(pk=archiveresult.pk).update(**dates)
+            for key, value in dates.items():
+                setattr(archiveresult, key, value)
+        existing[(plugin, hook_name)] = archiveresult
+
+    def write_index_json(self):
+        """Write index.json in 0.9.x format (deprecated, use write_index_jsonl)."""
+        import json
+
+        index_path = Path(self.output_dir) / "index.json"
+
+        data = {
+            "url": self.url,
+            "timestamp": self.timestamp,
+            "title": self.title or "",
+            "tags": ",".join(sorted(self.tags.values_list("name", flat=True))),
+            "fs_version": self.fs_version,
+            "bookmarked_at": self.bookmarked_at.isoformat() if self.bookmarked_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "archive_results": [
+                {
+                    "plugin": ar.plugin,
+                    "status": ar.status,
+                    "start_ts": ar.start_ts.isoformat() if ar.start_ts else None,
+                    "end_ts": ar.end_ts.isoformat() if ar.end_ts else None,
+                    "output": ar.output_str or "",
+                    "cmd": ar.cmd if isinstance(ar.cmd, list) else [],
+                    "pwd": ar.pwd,
+                }
+                for ar in ArchiveResult.objects.filter(snapshot=self).order_by("start_ts")
+            ],
+        }
+
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(index_path, "w") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+
+    def write_index_jsonl(self, output_dir: Path | None = None, *, snapshot_record: dict | None = None):
+        """
+        Write index.jsonl in flat JSONL format.
+
+        Each line is a JSON record with a 'type' field:
+        - Snapshot: snapshot metadata (crawl_id, url, tags, etc.)
+        - ArchiveResult: extractor results (plugin, status, output, etc.)
+        - Binary: binary info used for the extraction
+        - Process: process execution details (cmd, exit_code, timing, etc.)
+        """
+        import json
+
+        output_dir = Path(output_dir) if output_dir is not None else Path(self.output_dir)
+        index_path = output_dir / CONSTANTS.JSONL_INDEX_FILENAME
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+
+        archive_results = list(self.archiveresult_set.select_related("process__binary").order_by("start_ts"))
+
+        # Build canonical records before replacing the file so legacy records
+        # without a corresponding DB row can be retained byte-for-byte.
+        binaries_seen = set()
+        processes_seen = set()
+        # Sealing publishes its intended terminal record before committing that
+        # status to the DB. The DB lease remains authoritative until that commit.
+        records = [snapshot_record if snapshot_record is not None else self.to_json(), self.crawl.to_json()]
+        for ar in archive_results:
+            process = ar.process_record
+            if process and process.binary and process.binary_id not in binaries_seen:
+                binaries_seen.add(process.binary_id)
+                records.append(process.binary.to_json())
+            if process and process.id not in processes_seen:
+                processes_seen.add(process.id)
+                records.append(process.to_json())
+            records.append(ar.to_json(snapshot_output_dir=output_dir))
+
+        canonical_keys = {
+            (record.get("type"), str(record.get("id"))) for record in records if record.get("type") and record.get("id") is not None
+        }
+        preserved_lines = []
+        if index_path.exists():
+            # Iterate physical JSONL lines: splitlines() also splits valid
+            # Unicode string contents and would corrupt retained evidence.
+            with index_path.open(encoding="utf-8") as source:
+                for line in source:
+                    try:
+                        existing_record = json.loads(line)
+                    except json.JSONDecodeError:
+                        preserved_lines.append(line)
+                        continue
+                    if existing_record.get("type") == "Snapshot":
+                        records[0] = {**existing_record, **records[0]}
+                        continue
+                    key = (existing_record.get("type"), str(existing_record.get("id")))
+                    if existing_record.get("id") is None or key not in canonical_keys:
+                        preserved_lines.append(line)
+
+        tmp_index_path = index_path.with_name(f".{index_path.name}.tmp")
+        with open(tmp_index_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(records[0]) + "\n")
+            for line in preserved_lines:
+                f.write(line)
+                if not line.endswith("\n"):
+                    f.write("\n")
+            for record in records[1:]:
+                f.write(json.dumps(record) + "\n")
+        os.replace(tmp_index_path, index_path)
+
+    def read_index_jsonl(self, output_dir: Path | None = None) -> dict:
+        """
+        Read index.jsonl and return parsed records grouped by type.
+
+        Returns dict with keys: 'snapshot', 'archive_results', 'binaries', 'processes'
+        """
+        from archivebox.machine.models import Process
+        from archivebox.misc.jsonl import (
+            TYPE_ARCHIVERESULT,
+            TYPE_BINARY,
+            TYPE_BINARYREQUEST,
+            TYPE_PROCESS,
+            TYPE_SNAPSHOT,
+        )
+
+        output_dir = Path(output_dir) if output_dir is not None else Path(self.output_dir)
+        index_path = output_dir / CONSTANTS.JSONL_INDEX_FILENAME
+        result: dict[str, Any] = {
+            "snapshot": None,
+            "archive_results": [],
+            "binaries": [],
+            "processes": [],
+        }
+
+        if not index_path.exists():
+            return result
+
+        records = Process.parse_records_from_text(index_path.read_text())
+        for record in records:
+            record_type = record.get("type")
+            if record_type == TYPE_SNAPSHOT:
+                result["snapshot"] = record
+            elif record_type == TYPE_ARCHIVERESULT:
+                result["archive_results"].append(record)
+            elif record_type in {TYPE_BINARYREQUEST, TYPE_BINARY}:
+                result["binaries"].append(record)
+            elif record_type == TYPE_PROCESS:
+                result["processes"].append(record)
+
+        return result
+
+    def convert_index_json_to_jsonl(self, output_dir: Path | None = None) -> bool:
+        """
+        Convert index.json to index.jsonl format.
+
+        Reads existing index.json and creates index.jsonl while preserving the
+        original JSON byte-for-byte for unknown legacy metadata.
+        Returns True if conversion was performed, False if no conversion needed.
+        """
+        import json
+
+        output_dir = Path(output_dir) if output_dir is not None else Path(self.output_dir)
+        json_path = output_dir / CONSTANTS.JSON_INDEX_FILENAME
+        jsonl_path = output_dir / CONSTANTS.JSONL_INDEX_FILENAME
+
+        # Skip if already converted or no json file exists. Keep a divergent
+        # legacy JSON index intact instead of silently discarding its metadata.
+        if jsonl_path.exists():
+            return False
+        if not json_path.exists():
+            return False
+
+        try:
+            with open(json_path) as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return False
+
+        # Detect format version and extract records
+        fs_version = data.get("fs_version", "0.7.0")
+
+        records = []
+        snapshot_record = {
+            "type": "Snapshot",
+            "id": str(self.id),
+            "crawl_id": str(self.crawl_id) if self.crawl_id else None,
+            "url": data.get("url", self.url),
+            "timestamp": data.get("timestamp", self.timestamp),
+            "title": data.get("title", self.title or ""),
+            "tags": data.get("tags", ""),
+            "fs_version": fs_version,
+            "bookmarked_at": data.get("bookmarked_at"),
+            "created_at": data.get("created_at"),
+        }
+        records.append(snapshot_record)
+
+        # Handle 0.8.x/0.9.x format (archive_results list)
+        for result_data in data.get("archive_results", []):
+            ar_record = {
+                **{key: result_data[key] for key in ("id", "created_at", "modified_at") if result_data.get(key)},
+                "type": "ArchiveResult",
+                "snapshot_id": str(self.id),
+                "plugin": result_data.get("plugin", ""),
+                "hook_name": result_data.get("hook_name", ""),
+                "status": result_data.get("status") or ArchiveResult.StatusChoices.FAILED,
+                "output_str": result_data.get("output_str") or result_data.get("output", ""),
+                "output_json": result_data.get("output_json"),
+                "output_files": result_data.get("output_files"),
+                "output_size": result_data.get("output_size"),
+                "output_mimetypes": result_data.get("output_mimetypes", ""),
+                "start_ts": result_data.get("start_ts"),
+                "end_ts": result_data.get("end_ts"),
+            }
+            if result_data.get("cmd"):
+                ar_record["cmd"] = result_data["cmd"]
+            if result_data.get("pwd"):
+                ar_record["pwd"] = result_data["pwd"]
+            records.append(ar_record)
+
+        # Handle 0.7.x format (history dict)
+        if "history" in data and isinstance(data["history"], dict):
+            for plugin, result_list in data["history"].items():
+                if not isinstance(result_list, list):
+                    continue
+                for result_data in result_list:
+                    ar_record = {
+                        **{key: result_data[key] for key in ("id", "created_at", "modified_at") if result_data.get(key)},
+                        "type": "ArchiveResult",
+                        "snapshot_id": str(self.id),
+                        "plugin": result_data.get("plugin") or result_data.get("extractor") or plugin,
+                        "hook_name": result_data.get("hook_name", ""),
+                        "status": result_data.get("status") or ArchiveResult.StatusChoices.FAILED,
+                        "output_str": result_data.get("output_str") or result_data.get("output", ""),
+                        "output_json": result_data.get("output_json"),
+                        "output_files": result_data.get("output_files"),
+                        "output_size": result_data.get("output_size"),
+                        "output_mimetypes": result_data.get("output_mimetypes", ""),
+                        "start_ts": result_data.get("start_ts"),
+                        "end_ts": result_data.get("end_ts"),
+                    }
+                    if result_data.get("cmd"):
+                        ar_record["cmd"] = result_data["cmd"]
+                    if result_data.get("pwd"):
+                        ar_record["pwd"] = result_data["pwd"]
+                    records.append(ar_record)
+
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_jsonl_path = jsonl_path.with_name(f".{jsonl_path.name}.tmp")
+        with open(tmp_jsonl_path, "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(record) + "\n" for record in records))
+        os.replace(tmp_jsonl_path, jsonl_path)
+
+        return True
+
+    # =========================================================================
+    # Snapshot Utilities
+    # =========================================================================
+
+    @staticmethod
+    def move_directory_to_invalid(snapshot_dir: Path):
+        """
+        Move invalid directory to data/invalid/YYYYMMDD/.
+
+        Used by: archivebox update (when encountering invalid directories)
+        """
+        import shutil
+
+        invalid_dir = CONSTANTS.DATA_DIR / "invalid" / datetime.now(UTC).strftime("%Y%m%d")
+        invalid_dir.mkdir(parents=True, exist_ok=True)
+
+        dest = invalid_dir / snapshot_dir.name
+        counter = 1
+        while dest.exists():
+            dest = invalid_dir / f"{snapshot_dir.name}_{counter}"
+            counter += 1
+
+        try:
+            shutil.move(str(snapshot_dir), str(dest))
+        except OSError:
+            return
+
+    @classmethod
+    def find_and_merge_duplicates(cls) -> int:
+        """
+        Find and merge snapshots with same url:timestamp.
+        Returns count of duplicate sets merged.
+
+        Used by: archivebox update (Phase 3: deduplication)
+        """
+        from django.db.models import Count
+
+        duplicates = cls.objects.values("url", "timestamp").annotate(count=Count("id")).filter(count__gt=1)
+
+        merged = 0
+        for dup in duplicates.iterator(chunk_size=500):
+            snapshots = list(
+                cls.objects.filter(url=dup["url"], timestamp=dup["timestamp"]).order_by("created_at"),  # Keep oldest
+            )
+
+            if len(snapshots) > 1:
+                try:
+                    cls._merge_snapshots(snapshots)
+                    merged += 1
+                except OSError:
+                    continue
+
+        return merged
+
+    @classmethod
+    def _merge_snapshots(cls, snapshots: Sequence["Snapshot"]):
+        """
+        Merge exact duplicates.
+        Keep oldest, union files + ArchiveResults.
+        """
+        import shutil
+
+        keeper = snapshots[0]
+        duplicates = snapshots[1:]
+
+        keeper_dir = Path(keeper.output_dir)
+
+        for dup in duplicates:
+            dup_dir = Path(dup.output_dir)
+
+            # Merge files
+            if dup_dir.exists() and dup_dir != keeper_dir:
+                for dup_file in dup_dir.rglob("*"):
+                    if not dup_file.is_file():
+                        continue
+
+                    rel = dup_file.relative_to(dup_dir)
+                    keeper_file = keeper_dir / rel
+
+                    if not keeper_file.exists():
+                        keeper_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(dup_file, keeper_file)
+
+                try:
+                    shutil.rmtree(dup_dir)
+                except OSError:
+                    continue
+
+            # Merge tags
+            for tag in dup.tags.all():
+                keeper.add_tag_ids([tag.pk])
+
+            # Move each hook result, merging only an exact identity collision.
+            for result in ArchiveResult.objects.filter(snapshot=dup):
+                existing = ArchiveResult.objects.filter(
+                    snapshot=keeper,
+                    plugin=result.plugin,
+                    hook_name=result.hook_name,
+                ).first()
+                if existing is None:
+                    result.snapshot = keeper
+                    result.save(update_fields=["snapshot", "modified_at"])
+                    continue
+
+                output_files = {**(existing.output_files or {}), **(result.output_files or {})}
+                existing.output_files = output_files
+                existing.output_size = max(
+                    sum(
+                        ArchiveResult._coerce_output_file_size(metadata.get("size"))
+                        for metadata in output_files.values()
+                        if isinstance(metadata, dict)
+                    ),
+                    existing.output_size,
+                    result.output_size,
+                )
+                if result.modified_at >= existing.modified_at:
+                    existing.status = result.status
+                    existing.output_str = result.output_str
+                    existing.output_json = result.output_json
+                    existing.start_ts = result.start_ts
+                    existing.end_ts = result.end_ts
+                existing.output_mimetypes = ",".join(
+                    sorted(
+                        {
+                            mimetype.strip()
+                            for value in (existing.output_mimetypes, result.output_mimetypes)
+                            for mimetype in value.split(",")
+                            if mimetype.strip()
+                        },
+                    ),
+                )
+                existing.save()
+                result.delete()
+
+            # Delete
+            dup.delete()
+
+    # =========================================================================
+    # Output Directory Properties
+    # =========================================================================
+
+    @property
+    def output_dir_parent(self) -> str:
+        return "archive"
+
+    @property
+    def output_dir_name(self) -> str:
+        return str(self.timestamp)
+
+    def archive(self, overwrite=False, methods=None):
+        updates = {
+            "status": self.StatusChoices.QUEUED,
+            "retry_at": timezone.now(),
+        }
+        if overwrite:
+            updates["downloaded_at"] = None
+        return int(self.update_and_requeue(**updates))
+
+    @admin.display(description="Tags")
+    def tags_str(self) -> str | None:
+        if "_tags_str_cached" in self.__dict__:
+            return self.__dict__["_tags_str_cached"]
+        calc_tags_str = lambda: ",".join(sorted(tag.name for tag in self.tags.all()))
+        prefetched_cache = self.__dict__.get("_prefetched_objects_cache", {})
+        if "tags" in prefetched_cache:
+            return calc_tags_str()
+        return calc_tags_str()
+
+    def plugin_output_path(self, plugin: str, archive_results=None) -> str | None:
+        """Return the first declared successful output path for one plugin."""
+        from archivebox.plugins.discovery import get_archive_result_names
+
+        result_names = get_archive_result_names(plugin)
+        if archive_results is None:
+            for cache_name in ("_snapshot_card_results", "_admin_output_results", "_admin_archiveresults"):
+                if cache_name in self.__dict__:
+                    archive_results = self.__dict__[cache_name]
+                    break
+        if archive_results is None:
+            archive_results = self.__dict__.get("_prefetched_objects_cache", {}).get("archiveresult_set")
+        if archive_results is None:
+            archive_results = self.archiveresult_set.filter(plugin__in=result_names, status=ArchiveResult.StatusChoices.SUCCEEDED).only(
+                "plugin",
+                "status",
+                "output_str",
+                "output_files",
+            )
+
+        for result in archive_results:
+            if result.plugin not in result_names or result.status != ArchiveResult.StatusChoices.SUCCEEDED:
+                continue
+            try:
+                output_path = result.embed_path()
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if output_path:
+                return output_path
+        return None
+
+    def icons(self, path: str | None = None, prefix: str = "/", quote_paths: bool = False) -> str:
+        """Generate HTML icons showing which extractor plugins have succeeded for this snapshot"""
+        from django.utils.html import format_html
+
+        from archivebox.core.routes_util import build_snapshot_detail_path, build_snapshot_index_path, get_snapshot_output_anchor
+
+        compact_icons = self.__dict__.get("_icons_compact", False)
+
+        def calc_icons():
+            from archivebox.core.list_results_util import ListResult
+            from archivebox.plugins.output_groups import (
+                OUTPUT_GROUPS,
+                display_plugin_name,
+                output_group_for_plugin,
+                order_output_plugins,
+                plugin_icon_is_hidden,
+                plugin_output_sizes,
+            )
+
+            precomputed_archive_results = self.__dict__.get("_icons_archive_results")
+            if precomputed_archive_results is not None and compact_icons:
+                archive_results = {
+                    plugin: result if isinstance(result, (ArchiveResult, ListResult)) else True
+                    for plugin, result in (
+                        precomputed_archive_results.items()
+                        if isinstance(precomputed_archive_results, dict)
+                        else ((plugin, True) for plugin in precomputed_archive_results)
+                    )
+                }
+                output_sizes = self.__dict__.get("_icons_output_sizes")
+                if output_sizes is None:
+                    output_sizes = plugin_output_sizes(result for result in archive_results.values() if isinstance(result, ArchiveResult))
+            else:
+                results = list(self.archiveresult_set.all())
+                output_sizes = plugin_output_sizes(results)
+                archive_results = {
+                    result.plugin: result
+                    for result in results
+                    if result.status == "succeeded" and (compact_icons or result.output_files or result.output_str)
+                }
+            ordered_plugins = order_output_plugins(archive_results, output_sizes)
+            if compact_icons and self.status == self.StatusChoices.STARTED:
+                progress_stats = self.__dict__.get("_icons_progress_stats") or self.get_progress_stats()
+                total = int(progress_stats.get("total") or 0)
+                succeeded = int(progress_stats.get("succeeded") or 0)
+                failed = int(progress_stats.get("failed") or 0)
+                skipped = int(progress_stats.get("skipped") or 0)
+                noresults = int(progress_stats.get("noresults") or 0)
+                running = int(progress_stats.get("running") or 0)
+                completed = succeeded + failed + skipped + noresults
+                percent = int((completed / total * 100) if total > 0 else 0)
+                successful_icons = format_html(
+                    '<div class="snapshot-successful-plugin-icons files-icons">{}</div>',
+                    mark_safe(self._compact_icon_piles(ordered_plugins, archive_results, linked=False)),
+                )
+                return format_html(
+                    '<div class="snapshot-files-progress" title="{} of {} hooks complete" style="min-width: 96px;">'
+                    '<div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">'
+                    '<span class="snapshot-progress-spinner" style="display: inline-block; width: 12px; height: 12px; border: 2px solid #e2e8f0; border-top-color: #3b82f6; border-radius: 50%; animation: snapshot-spin 0.8s linear infinite;"></span>'
+                    '<span style="font-size: 11px; color: #64748b;">{}/{} hooks</span>'
+                    "</div>"
+                    '<div style="background: #e2e8f0; border-radius: 4px; height: 6px; overflow: hidden;">'
+                    '<div style="background: #3b82f6; width: {}%; height: 100%; transition: width 0.3s;"></div>'
+                    "</div>"
+                    '<div style="font-size: 10px; color: #94a3b8; margin-top: 2px;">'
+                    "✓{} ✗{} ⏳{}"
+                    "</div>"
+                    "{}"
+                    "</div>",
+                    completed,
+                    total,
+                    completed,
+                    total,
+                    percent,
+                    succeeded,
+                    failed,
+                    running,
+                    successful_icons,
+                )
+
+            if compact_icons:
+                return format_html(
+                    '<span class="files-icons" style="font-size: 1em;">{}</span>',
+                    mark_safe(
+                        self._compact_icon_piles(
+                            ordered_plugins,
+                            archive_results,
+                            linked=True,
+                            archive_path=path or self.archive_path_from_db,
+                            prefix=prefix,
+                            quote_paths=quote_paths,
+                        ),
+                    ),
+                )
+
+            archive_path = path or self.archive_path_from_db
+            icons_by_group: dict[str, list[dict[str, object]]] = {group_id: [] for group_id, _, _ in OUTPUT_GROUPS}
+
+            for plugin in ordered_plugins:
+                if plugin_icon_is_hidden(plugin):
+                    continue
+                result = archive_results.get(plugin)
+                existing = result is True or bool(
+                    result and result.status == "succeeded" and (compact_icons or result.output_files or result.output_str),
+                )
+                if not existing:
+                    continue
+                icon = mark_safe(get_plugin_icon(plugin))
+
+                # Skip plugins with empty icons that have no output
+                # (e.g., staticfile only shows when there's actual output)
+                if not icon.strip():
+                    continue
+
+                embed_path = result.embed_path() if isinstance(result, (ArchiveResult, ListResult)) else f"{plugin}/"
+                if not embed_path or str(embed_path).strip() in (".", "/", "./"):
+                    continue
+                output_path = Path(str(embed_path))
+                if (
+                    quote_paths
+                    and not compact_icons
+                    and (output_path.is_absolute() or ".." in output_path.parts or not (Path(self.output_dir) / output_path).exists())
+                ):
+                    continue
+                group_id = output_group_for_plugin(plugin)
+                anchor_path = get_snapshot_output_anchor(plugin, embed_path)
+                icons_by_group[group_id].append(
+                    {
+                        "plugin": plugin,
+                        "icon": icon,
+                        "href": (
+                            build_snapshot_index_path(archive_path, output_path=anchor_path, prefix=prefix)
+                            if quote_paths
+                            else build_snapshot_detail_path(archive_path, output_path=anchor_path, prefix=prefix)
+                        ),
+                        "existing": bool(existing),
+                    },
+                )
+
+            output = []
+            for group_id, label, _ in OUTPUT_GROUPS:
+                icons = icons_by_group[group_id]
+                if icons:
+                    top = icons[0]
+                    front_index = 0
+                    pile_column = len(output)
+                    top_html = format_html(
+                        '<a href="{}" class="exists-{} files-icon-pile-top files-icon-pile-cover files-icon-plugin--{}" aria-label="{}" data-tooltip="{}" style="--files-icon-front-index:{}">{}</a>',
+                        top["href"],
+                        str(top["existing"]),
+                        top["plugin"],
+                        label,
+                        label,
+                        front_index,
+                        top["icon"],
+                    )
+                    members = []
+                    for index, item in enumerate(icons):
+                        row = index // 5
+                        member_top = 26 + row * 18
+                        row_offset = (5 - min(5, len(icons) - row * 5)) * 11 + 3
+                        member_left = 3 + row_offset + (index % 5) * 22 - pile_column * 22
+                        members.append(
+                            format_html(
+                                '<a href="{}" class="exists-{} files-icon-plugin--{}" aria-label="{}" data-tooltip="{}" style="--files-icon-index:{};--files-icon-row:{};--files-icon-column:{};--files-icon-row-offset:{}px;--files-icon-member-left:{}px;--files-icon-member-top:{}px">{}</a>',
+                                item["href"],
+                                str(item["existing"]),
+                                item["plugin"],
+                                display_plugin_name(item["plugin"]),
+                                item["plugin"],
+                                index,
+                                row,
+                                index % 5,
+                                row_offset,
+                                member_left,
+                                member_top,
+                                item["icon"],
+                            ),
+                        )
+                    pile_contents = format_html(
+                        '<span class="files-icon-pile-backplate" aria-hidden="true"></span><span class="files-icon-pile-hover-bridge" aria-hidden="true"></span>{}{}',
+                        top_html,
+                        mark_safe("".join(str(icon) for icon in members)),
+                    )
+                    output.append(
+                        format_html(
+                            '<span class="files-icon-pile files-icon-pile--{}" role="group" aria-label="{} saved outputs" style="--files-icon-count:{};--files-icon-pile-column:{};--files-icon-front-index:{};--files-icon-popup-left:{}px;--files-icon-front-offset:{}px;--files-icon-bridge-start:{}px;--files-icon-bridge-end:{}px;--files-icon-rows:{};--files-icon-card-height:{}px;--files-icon-card-width:{}px">{}</span>',
+                            group_id,
+                            label,
+                            len(icons),
+                            pile_column,
+                            front_index,
+                            pile_column * -22,
+                            front_index * 2,
+                            pile_column * 22 + front_index * 2,
+                            pile_column * 22 + front_index * 2 + 16,
+                            (len(icons) + 4) // 5,
+                            ((len(icons) + 4) // 5) * 18 + 8,
+                            116,
+                            pile_contents,
+                        ),
+                    )
+
+            return format_html(
+                '<span class="files-icons" style="font-size: 1em;">{}</span>',
+                mark_safe("".join(str(pile) for pile in output)),
+            )
+
+        return calc_icons()
+
+    @staticmethod
+    def _compact_icon_piles(
+        ordered_plugins: list[str],
+        archive_results: dict[str, Any],
+        *,
+        linked: bool,
+        archive_path: str = "",
+        prefix: str = "/",
+        quote_paths: bool = False,
+    ) -> str:
+        """Render list-row file icon piles (public index) as plain strings.
+
+        A page renders ~2,000 icons, so this skips format_html's lazy escaping
+        (html.escape gives the same text) and writes only the CSS variables
+        public_index.html/admin.css read, leaving out values equal to their
+        var() fallback. That keeps every icon, link, label and position while
+        cutting the row HTML that dominated page size and render time.
+        """
+        from html import escape
+
+        from archivebox.core.list_results_util import ListResult
+        from archivebox.core.routes_util import build_snapshot_detail_path, build_snapshot_index_path, get_snapshot_output_anchor
+        from archivebox.plugins.discovery import get_plugin_list_icon
+        from archivebox.plugins.output_groups import OUTPUT_GROUPS, display_plugin_name, output_group_for_plugin, plugin_icon_is_hidden
+
+        build_path = build_snapshot_index_path if quote_paths else build_snapshot_detail_path
+        icons_by_group: dict[str, list[tuple[str, str, str]]] = {group_id: [] for group_id, _, _ in OUTPUT_GROUPS}
+        for plugin in ordered_plugins:
+            if plugin_icon_is_hidden(plugin):
+                continue
+            result = archive_results.get(plugin)
+            href = ""
+            if linked and not (result is True or (result and result.status == "succeeded")):
+                continue
+            if not str(get_plugin_icon(plugin)).strip():
+                continue
+            # The page draws each icon's SVG once (see get_plugin_list_icon).
+            icon = str(get_plugin_list_icon(plugin))
+            if linked:
+                embed_path = result.embed_path() if isinstance(result, (ArchiveResult, ListResult)) else f"{plugin}/"
+                if not embed_path or str(embed_path).strip() in (".", "/", "./"):
+                    continue
+                href = build_path(archive_path, output_path=get_snapshot_output_anchor(plugin, embed_path), prefix=prefix)
+            icons_by_group[output_group_for_plugin(plugin)].append((plugin, icon, escape(href)))
+
+        tag = "a" if linked else "span"
+        piles = []
+        for group_id, label, _ in OUTPUT_GROUPS:
+            icons = icons_by_group[group_id]
+            if not icons:
+                continue
+            column = len(piles)
+            rows = (len(icons) + 4) // 5
+            label = escape(label)
+            pile_vars = []
+            if column:
+                pile_vars += [
+                    f"--files-icon-popup-left:{column * -22}px",
+                    f"--files-icon-bridge-start:{column * 22}px",
+                    f"--files-icon-bridge-end:{column * 22 + 16}px",
+                ]
+            if rows > 1:
+                pile_vars.append(f"--files-icon-rows:{rows}")
+            pile_style = f' style="{";".join(pile_vars)}"' if pile_vars else ""
+            top_plugin, top_icon, top_href = icons[0]
+            href_attr = f' href="{top_href}"' if linked else ""
+            parts = [
+                f'<span class="files-icon-pile files-icon-pile--{escape(group_id)}" role="group" aria-label="{label} saved outputs"{pile_style}>',
+                '<span class="files-icon-pile-backplate" aria-hidden="true"></span><span class="files-icon-pile-hover-bridge" aria-hidden="true"></span>',
+                f'<{tag}{href_attr} class="files-icon-pile-top files-icon-pile-cover files-icon-plugin--{escape(top_plugin)}" aria-label="{label}" data-tooltip="{label}">{top_icon}</{tag}>',
+            ]
+            for index, (plugin, icon, href) in enumerate(icons):
+                row = index // 5
+                row_offset = (5 - min(5, len(icons) - row * 5)) * 11 + 3
+                member_vars = [f"--files-icon-index:{index}"] if index else []
+                if row:
+                    member_vars.append(f"--files-icon-row:{row}")
+                member_vars.append(f"--files-icon-member-left:{3 + row_offset + (index % 5) * 22 - column * 22}px")
+                href_attr = f' href="{href}"' if linked else ""
+                parts.append(
+                    f'<{tag}{href_attr} class="files-icon-plugin--{escape(plugin)}" aria-label="{escape(display_plugin_name(plugin))}" '
+                    f'data-tooltip="{escape(plugin)}" style="{";".join(member_vars)}">{icon}</{tag}>',
+                )
+            parts.append("</span>")
+            piles.append("".join(parts))
+        return "".join(piles)
+
+    @property
+    def api_url(self) -> str:
+        return str(reverse_lazy("api-1:get_snapshot", args=[self.id]))
+
+    def get_absolute_url(self):
+        from archivebox.core.routes_util import build_snapshot_detail_path
+
+        return build_snapshot_detail_path(self.archive_path_from_db)
+
+    @cached_property
+    def domain(self) -> str:
+        return url_domain(self.url)
+
+    @property
+    def title_stripped(self) -> str:
+        return (self.title or "").strip()
+
+    @staticmethod
+    def _normalize_title_candidate(candidate: str | None, *, snapshot_url: str) -> str:
+        decoded_candidate = htmldecode(candidate)
+        title = htmldecode(sanitize_html_text(decoded_candidate))
+        title = " ".join(line.strip() for line in title.splitlines() if line.strip()).strip()
+        if not title:
+            return ""
+        if title.lower() in {"pending...", "no title found", "unable to detect page title"}:
+            return ""
+        if title == snapshot_url:
+            return ""
+        if title.startswith(("http://", "https://")):
+            return ""
+        if "/" in title and title.lower().endswith(".txt"):
+            return ""
+        return title
+
+    @property
+    def resolved_title(self) -> str:
+        stored_title = self._normalize_title_candidate(self.title, snapshot_url=self.url)
+        if stored_title:
+            return stored_title
+
+        loaded_results = self.__dict__.get("_admin_archiveresults")
+        if loaded_results is None:
+            title_results = (
+                self.archiveresult_set.filter(
+                    plugin="title",
+                    status=ArchiveResult.StatusChoices.SUCCEEDED,
+                )
+                .exclude(output_str="")
+                .order_by("-start_ts", "-end_ts", "-created_at")
+                .only("output_str")
+            )
+        else:
+            title_results = reversed(
+                [
+                    result
+                    for result in loaded_results
+                    if result.plugin == "title" and result.status == ArchiveResult.StatusChoices.SUCCEEDED and result.output_str
+                ],
+            )
+        for title_result in title_results:
+            result_title = self._normalize_title_candidate(title_result.output_str, snapshot_url=self.url)
+            if result_title:
+                return result_title
+
+        title_file = self.output_dir / "title" / "title.txt"
+        if title_file.exists():
+            try:
+                file_title = self._normalize_title_candidate(title_file.read_text(encoding="utf-8"), snapshot_url=self.url)
+            except OSError:
+                file_title = ""
+            if file_title:
+                return file_title
+
+        return ""
+
+    @cached_property
+    def hashes_index(self) -> dict[str, dict[str, Any]]:
+        hashes_path = self.output_dir / "hashes" / "hashes.json"
+        if not hashes_path.exists():
+            return {}
+
+        try:
+            data = json.loads(hashes_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            return {}
+
+        index: dict[str, dict[str, Any]] = {}
+        if isinstance(data, dict) and isinstance(data.get("files"), list):
+            for entry in data["files"]:
+                if not isinstance(entry, dict):
+                    continue
+                path = str(entry.get("path") or "").strip().rstrip("/")
+                if not path:
+                    continue
+                index[path] = {
+                    "size": entry.get("size") or entry.get("num_bytes") or entry.get("bytes") or 0,
+                    "is_dir": bool(entry.get("is_dir")) or str(entry.get("path") or "").endswith("/"),
+                    "hash": entry.get("hash") or entry.get("hash_sha256"),
+                }
+        elif isinstance(data, dict):
+            for path, entry in data.items():
+                if not isinstance(entry, dict) or path == ".":
+                    continue
+                clean_path = str(path).rstrip("/")
+                if not clean_path:
+                    continue
+                index[clean_path] = {
+                    "size": entry.get("size") or entry.get("num_bytes") or 0,
+                    "is_dir": bool(entry.get("mime_type") == "inode/directory" or str(path).endswith("/")),
+                    "hash": entry.get("hash") or entry.get("hash_sha256"),
+                }
+        return index
+
+    @property
+    def output_dir(self) -> Path:
+        """The filesystem path to the snapshot's output directory."""
+        import os
+
+        current_path = self.get_storage_path_for_version(self.fs_version)
+
+        # WHY: once a row is at the latest layout, `archivebox update --rescan
+        # --migrate-only` (or the orchestrator's lazy migration) has already
+        # moved its files here, so trust the DB. The probes below are remote
+        # round trips on FUSE-mounted archive storage and are only a last-resort
+        # fallback for rows still awaiting migration.
+        if self.fs_version == self._fs_current_version():
+            return current_path
+
+        if current_path.exists():
+            return current_path
+
+        if self.fs_version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            hyphen_path = current_path.with_name(str(uuid.UUID(str(self.id))))
+            if hyphen_path.exists():
+                return hyphen_path
+
+        # Check for backwards-compat symlink
+        old_path = CONSTANTS.ARCHIVE_DIR / self.timestamp
+        if old_path.is_symlink():
+            link_target = Path(os.readlink(old_path))
+            return (old_path.parent / link_target).resolve() if not link_target.is_absolute() else link_target.resolve()
+        elif old_path.exists():
+            return old_path
+
+        return current_path
+
+    def ensure_crawl_symlink(self, *, crawl_dir: Path | None = None, snapshot_dir: Path | None = None) -> None:
+        """Ensure snapshot is symlinked under its crawl output directory."""
+        import os
+        from pathlib import Path
+
+        if crawl_dir is None:
+            if not self.crawl_id:
+                return
+            try:
+                crawl = self.crawl
+            except ObjectDoesNotExist:
+                crawl = None
+            if crawl is None:
+                crawl = Crawl.objects.filter(id=self.crawl_id).select_related("created_by").first()
+            if not crawl:
+                return
+            # Keep a historical crawl tree in place behind its canonical alias
+            # before creating this snapshot's projection; never merge whole trees.
+            crawl.migrate_legacy_output_dir()
+            crawl_dir = Path(crawl.output_dir)
+
+        domain = self.extract_domain_from_url(self.url)
+
+        link_path = Path(crawl_dir) / CONSTANTS.SNAPSHOTS_DIR_NAME / domain / compact_uuid(self.id).hex
+        link_parent = link_path.parent
+        link_parent.mkdir(parents=True, exist_ok=True)
+
+        target = Path(snapshot_dir) if snapshot_dir is not None else Path(self.output_dir)
+        if link_path.exists() or link_path.is_symlink():
+            if link_path.is_symlink():
+                if link_path.resolve() == target.resolve():
+                    return
+                link_path.unlink(missing_ok=True)
+            else:
+                return
+
+        rel_target = os.path.relpath(target, link_parent)
+        try:
+            link_path.symlink_to(rel_target, target_is_directory=True)
+        except OSError:
+            return
+
+    def remove_legacy_archive_symlink(self) -> None:
+        """Remove a stale archive/<timestamp> compatibility projection."""
+        legacy_path = CONSTANTS.ARCHIVE_DIR / self.timestamp
+        current_path = self.get_storage_path_for_version(self._fs_current_version())
+        if not legacy_path.is_symlink() or not current_path.exists():
+            return
+
+        try:
+            points_to_current_path = legacy_path.resolve(strict=True) == current_path.resolve(strict=True)
+        except OSError:
+            points_to_current_path = False
+
+        if points_to_current_path:
+            legacy_path.unlink(missing_ok=True)
+
+    def reconcile_filesystem_links(self) -> None:
+        """Repair filesystem projections after a save or migration."""
+        self.remove_legacy_archive_symlink()
+        self.ensure_crawl_symlink()
+
+    @cached_property
+    def legacy_archive_path(self) -> str:
+        return f"{CONSTANTS.ARCHIVE_DIR_NAME}/{self.timestamp}"
+
+    @classmethod
+    def archive_path_for_values(
+        cls,
+        *,
+        fs_version: str,
+        timestamp: str,
+        snapshot_id,
+        url: str,
+        username: str = "web",
+        bookmarked_at=None,
+        created_at=None,
+    ) -> str:
+        """Build the public detail path without consulting the filesystem."""
+        legacy_path = f"{CONSTANTS.ARCHIVE_DIR_NAME}/{timestamp}"
+        if fs_version not in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            return legacy_path
+
+        date_base = bookmarked_at or created_at
+        if not date_base:
+            return legacy_path
+
+        username = username if username and username != "system" else "web"
+        date_str = date_base.strftime("%Y%m%d")
+        domain = cls.extract_domain_from_url(url)
+        return f"{username}/{date_str}/{domain}/{snapshot_id}"
+
+    @cached_property
+    def archive_path_from_db(self) -> str:
+        """Best-effort public URL path derived from DB fields only."""
+        username = "web"
+        if self.fs_version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            crawl = self.crawl if self.crawl_id else None
+            if crawl and crawl.created_by_id:
+                username = crawl.created_by.username
+        return self.archive_path_for_values(
+            fs_version=self.fs_version,
+            timestamp=self.timestamp,
+            snapshot_id=self.id,
+            url=self.url,
+            username=username,
+            bookmarked_at=self.bookmarked_at,
+            created_at=self.created_at,
+        )
+
+    @cached_property
+    def url_path(self) -> str:
+        """URL path matching the current snapshot output_dir layout."""
+        if self.fs_version in ("0.9.0", "0.9.1", "0.9.2", "0.9.3", "0.9.4", "0.9.5", "1.0.0"):
+            return self.archive_path_from_db
+
+        output_dir = Path(self.output_dir).resolve()
+        try:
+            rel_users_path = output_dir.relative_to(CONSTANTS.USERS_DIR)
+        except ValueError:
+            rel_users_path = None
+
+        if rel_users_path:
+            parts = rel_users_path.parts
+            # Configured users root: <username>/snapshots/<YYYYMMDD>/<domain>/<uuid>/
+            if len(parts) >= 5 and parts[1] == CONSTANTS.SNAPSHOTS_DIR_NAME:
+                username = parts[0]
+                if username == "system":
+                    username = "web"
+                date_str = parts[2]
+                domain = parts[3]
+                snapshot_id = parts[4].replace("-", "")
+                return f"{username}/{date_str}/{domain}/{snapshot_id}"
+
+        try:
+            rel_path = output_dir.relative_to(CONSTANTS.DATA_DIR)
+        except ValueError:
+            return self.legacy_archive_path
+
+        parts = rel_path.parts
+        # New layout: archive/users/<username>/snapshots/<YYYYMMDD>/<domain>/<uuid>/
+        if (
+            len(parts) >= 7
+            and parts[0] == CONSTANTS.ARCHIVE_DIR_NAME
+            and parts[1] == CONSTANTS.USERS_DIR_NAME
+            and parts[3] == CONSTANTS.SNAPSHOTS_DIR_NAME
+        ):
+            username = parts[2]
+            if username == "system":
+                username = "web"
+            date_str = parts[4]
+            domain = parts[5]
+            snapshot_id = parts[6].replace("-", "")
+            return f"{username}/{date_str}/{domain}/{snapshot_id}"
+
+        # Previous dev layout: users/<username>/snapshots/<YYYYMMDD>/<domain>/<uuid>/
+        if len(parts) >= 6 and parts[0] == "users" and parts[2] == "snapshots":
+            username = parts[1]
+            if username == "system":
+                username = "web"
+            date_str = parts[3]
+            domain = parts[4]
+            snapshot_id = parts[5].replace("-", "")
+            return f"{username}/{date_str}/{domain}/{snapshot_id}"
+
+        # Legacy layout: archive/<timestamp>/
+        if len(parts) >= 2 and parts[0] == CONSTANTS.ARCHIVE_DIR_NAME:
+            return f"{parts[0]}/{parts[1]}"
+
+        return "/".join(parts)
+
+    @cached_property
+    def archive_path(self):
+        return self.url_path
+
+    @cached_property
+    def archive_size(self):
+        return int(self.output_size or 0)
+
+    def save_tags(self, tags: Iterable[str] = (), *, created_by: Any = None) -> None:
+        from archivebox.core.tag_util import get_or_create_tag
+
+        tag_ids = {get_or_create_tag(tag, created_by=created_by)[0].pk for tag in tags if tag.strip()}
+        existing_tag_ids = set(SnapshotTag.objects.filter(snapshot_id=self.pk).values_list("tag_id", flat=True))
+        self.remove_tag_ids(existing_tag_ids - tag_ids)
+        self.add_tag_ids(tag_ids - existing_tag_ids)
+
+    def finalize_output_metadata(self) -> None:
+        """
+        Clean up background ArchiveResult hooks and empty results.
+
+        Called before entering the sealed state.
+        Reconcile late background outputs and hydrate result metadata.
+        """
+        # Clean up .pid files from output directory.
+        output_dir = Path(self.output_dir)
+        output_dir_exists = output_dir.exists()
+        if output_dir_exists:
+            for pid_file in output_dir.glob("**/*.pid"):
+                pid_file.unlink(missing_ok=True)
+
+            # Reconcile late background output without re-running hook-record
+            # dispatch. The abx-dl event projector is the sole status owner.
+            for ar in self.archiveresult_set.filter(hook_name__contains=".bg."):
+                ar.update_output_metadata_from_filesystem(snapshot_dir=output_dir)
+        else:
+            return
+
+        self.hydrate_archiveresult_output_metadata(snapshot_dir=output_dir)
+
+        # Keep empty historical rows. ArchiveResults for the same plugin share
+        # one output directory, so deleting any row can remove another row's
+        # files, including log-only and otherwise unrecognized outputs.
+
+    def to_json(self) -> dict:
+        """
+        Convert Snapshot model instance to a JSON-serializable dict.
+        Includes all fields needed to fully reconstruct/identify this snapshot.
+        """
+        from archivebox.config import VERSION
+        from archivebox.config.common import redact_sensitive_config
+
+        archive_size = self.archive_size
+
+        return {
+            "type": "Snapshot",
+            "schema_version": VERSION,
+            "id": str(self.id),
+            "crawl_id": str(self.crawl_id),
+            "url": self.url,
+            "title": self.title,
+            "tags": self.tags_str(),
+            "bookmarked_at": self.bookmarked_at.isoformat() if self.bookmarked_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "modified_at": self.modified_at.isoformat() if self.modified_at else None,
+            "downloaded_at": self.downloaded_at.isoformat() if self.downloaded_at else None,
+            "config": redact_sensitive_config(self.config),
+            "notes": self.notes,
+            "timestamp": self.timestamp,
+            "depth": self.depth,
+            "status": self.status,
+            "fs_version": self.fs_version,
+            "archive_size": archive_size,
+            "output_size": archive_size,
+        }
+
+    @staticmethod
+    def from_json(record: dict[str, Any], overrides: dict[str, Any] | None = None, queue_for_extraction: bool = True):
+        """
+        Create/update Snapshot from JSON dict.
+
+        Unified method that handles:
+        - ID-based patching: {"id": "...", "title": "new title"}
+        - URL-based create/update: {"url": "...", "title": "...", "tags": "..."}
+        - Auto-creates Crawl if not provided
+        - Optionally queues for extraction
+
+        Args:
+            record: Dict with 'url' (for create) or 'id' (for patch), plus other fields
+            overrides: Dict with 'crawl', 'snapshot' (parent), 'created_by_id'
+            queue_for_extraction: If True, sets status=QUEUED and retry_at (default: True)
+
+        Returns:
+            Snapshot instance or None
+        """
+        import re
+
+        from django.utils import timezone
+
+        from archivebox.base_models.models import get_or_create_system_user_pk
+
+        config = get_config()
+
+        overrides = overrides or {}
+
+        # If 'id' is provided, lookup and patch that specific snapshot
+        snapshot_id = record.get("id")
+        if snapshot_id:
+            try:
+                snapshot = Snapshot.objects.get(id=snapshot_id)
+
+                # Generically update all fields present in record
+                update_fields = []
+                for field_name, value in record.items():
+                    # Skip internal fields
+                    if field_name in ("id", "type"):
+                        continue
+
+                    # Skip if field doesn't exist on model
+                    if not hasattr(snapshot, field_name):
+                        continue
+
+                    # Special parsing for date fields
+                    if field_name in ("bookmarked_at", "retry_at", "created_at", "modified_at") and value and isinstance(value, str):
+                        value = parse_date(value)
+
+                    # Update field if value is provided and different
+                    if value is not None and getattr(snapshot, field_name) != value:
+                        setattr(snapshot, field_name, value)
+                        update_fields.append(field_name)
+
+                if update_fields:
+                    snapshot.save(update_fields=update_fields + ["modified_at"])
+
+                return snapshot
+            except Snapshot.DoesNotExist:
+                # ID not found, fall through to create-by-URL logic
+                pass
+
+        from archivebox.misc.util import fix_url_from_markdown, sanitize_extracted_url
+
+        url = sanitize_extracted_url(fix_url_from_markdown(str(record.get("url") or "").strip()))
+        if not url:
+            return None
+
+        # Determine or create crawl (every snapshot must have a crawl)
+        crawl = overrides.get("crawl")
+        parent_snapshot = overrides.get("snapshot")  # Parent snapshot
+        created_by_id = overrides.get("created_by_id") or (
+            parent_snapshot.created_by.pk if parent_snapshot else get_or_create_system_user_pk()
+        )
+
+        import sys
+
+        record_crawl_id = record.get("crawl_id")
+        if record_crawl_id and crawl and str(crawl.id) != str(record_crawl_id):
+            rprint(
+                f"[yellow]⚠️  Snapshot.from_json crawl mismatch: record has crawl_id={record_crawl_id}, overrides has crawl={crawl.id}[/yellow]",
+                file=sys.stderr,
+            )
+
+        # If no crawl provided, inherit from parent or auto-create one
+        if not crawl:
+            if parent_snapshot:
+                # Inherit crawl from parent snapshot
+                crawl = parent_snapshot.crawl
+            else:
+                # Auto-create a single-URL crawl
+                from archivebox.config import CONSTANTS
+                from archivebox.crawls.models import Crawl
+
+                timestamp_str = timezone.now().strftime("%Y-%m-%d__%H-%M-%S")
+                sources_file = CONSTANTS.SOURCES_DIR / f"{timestamp_str}__auto_crawl.txt"
+                sources_file.parent.mkdir(parents=True, exist_ok=True)
+                sources_file.write_text(url)
+
+                crawl = Crawl.objects.create(
+                    urls=url,
+                    max_depth=0,
+                    label=f"auto-created for {url[:50]}",
+                    created_by_id=created_by_id,
+                )
+                rprint(f"[red]⚠️  Snapshot.from_json auto-created new crawl {crawl.id} for url={url}[/red]", file=sys.stderr)
+
+        # Snapshot.save copies crawl defaults only on creation. Rediscovery
+        # can supply explicit metadata, but must not restore removed defaults.
+        tags_raw = record.get("tags", "")
+        tag_list = []
+        if isinstance(tags_raw, list):
+            tag_list.extend(tag.strip() for tag in tags_raw if tag.strip())
+        elif tags_raw:
+            tag_list.extend(tag.strip() for tag in re.split(config.TAG_SEPARATOR_PATTERN, tags_raw) if tag.strip())
+        tag_list = list(dict.fromkeys(tag_list))
+
+        # Check for existing snapshot with same URL in same crawl
+        # (URLs can exist in multiple crawls, but should be unique within a crawl).
+        # Its IRI/URI spellings (/über vs /%C3%BCber) are the same URL.
+        snapshot = Snapshot.objects.filter(url__in=equivalent_urls(url), crawl=crawl).order_by("-created_at").first()
+
+        title = record.get("title")
+        timestamp = record.get("timestamp")
+        timestamp_for_bookmark = Snapshot._select_best_timestamp(index_timestamp=timestamp, folder_name="")
+        try:
+            bookmarked_at = parse_date(record.get("bookmarked_at") or timestamp_for_bookmark)
+        except (TypeError, ValueError, OSError):
+            bookmarked_at = None
+        try:
+            created_at = parse_date(record.get("created_at"))
+        except (TypeError, ValueError, OSError):
+            created_at = None
+
+        if snapshot:
+            # Update existing snapshot
+            if title and (not snapshot.title or len(title) > len(snapshot.title or "")):
+                snapshot.title = title
+                snapshot.save(update_fields=["title", "modified_at"])
+        else:
+            # Create new snapshot
+            if timestamp:
+                while Snapshot.objects.filter(timestamp=timestamp).exists():
+                    timestamp = str(float(timestamp) + 1.0)
+
+            create_kwargs = {
+                "url": url,
+                "timestamp": timestamp,
+                "title": title,
+                "crawl": crawl,
+            }
+            if bookmarked_at:
+                create_kwargs["bookmarked_at"] = bookmarked_at
+            if created_at:
+                create_kwargs["created_at"] = created_at
+            snapshot = Snapshot.objects.create(**create_kwargs)
+
+        # Update tags
+        if tag_list:
+            existing_tags = set(snapshot.tags.values_list("name", flat=True))
+            new_tags = set(tag_list) | existing_tags
+            snapshot.save_tags(new_tags)
+
+        # Queue for extraction and update additional fields
+        update_fields = []
+
+        if queue_for_extraction:
+            if snapshot.status != Snapshot.StatusChoices.PAUSED:
+                snapshot.status = Snapshot.StatusChoices.QUEUED
+                update_fields.append("status")
+            snapshot.retry_at = timezone.now()
+            update_fields.append("retry_at")
+
+        # Update additional fields if provided
+        for field_name in ("depth", "parent_snapshot_id", "crawl_id", "bookmarked_at", "created_at", "downloaded_at"):
+            value = record.get(field_name)
+            if field_name in ("bookmarked_at", "created_at", "downloaded_at") and value and isinstance(value, str):
+                value = parse_date(value)
+            if value is not None and getattr(snapshot, field_name) != value:
+                setattr(snapshot, field_name, value)
+                update_fields.append(field_name)
+
+        if update_fields:
+            snapshot.save(update_fields=update_fields + ["modified_at"])
+
+        snapshot.ensure_crawl_symlink()
+
+        return snapshot
+
+    def get_progress_stats(self) -> dict:
+        """
+        Get progress statistics for this snapshot's archiving process.
+
+        Returns dict with:
+            - total: Total number of archive results
+            - succeeded: Number of succeeded results
+            - failed: Number of failed results
+            - running: Number of currently running results
+            - pending: Number of pending/queued results
+            - percent: Completion percentage (0-100)
+            - output_size: Total output size in bytes
+            - is_sealed: Whether the snapshot is in a final state
+        """
+        from django.db.models import Sum
+
+        results = self.archiveresult_set.all()
+
+        counts = ArchiveResult.status_counts(
+            results,
+            (
+                ArchiveResult.StatusChoices.SUCCEEDED,
+                ArchiveResult.StatusChoices.FAILED,
+                ArchiveResult.StatusChoices.STARTED,
+                ArchiveResult.StatusChoices.SKIPPED,
+                ArchiveResult.StatusChoices.NORESULTS,
+            ),
+        )
+        succeeded = counts.get(ArchiveResult.StatusChoices.SUCCEEDED, 0)
+        failed = counts.get(ArchiveResult.StatusChoices.FAILED, 0)
+        running = counts.get(ArchiveResult.StatusChoices.STARTED, 0)
+        skipped = counts.get(ArchiveResult.StatusChoices.SKIPPED, 0)
+        noresults = counts.get(ArchiveResult.StatusChoices.NORESULTS, 0)
+        total = results.count()
+        pending = total - succeeded - failed - running - skipped - noresults
+
+        # Calculate percentage (succeeded + failed + skipped + noresults as completed)
+        completed = succeeded + failed + skipped + noresults
+        percent = int((completed / total * 100) if total > 0 else 0)
+
+        # Sum output sizes
+        output_size = results.aggregate(total_size=Sum("output_size"))["total_size"] or 0
+
+        # Check if sealed
+        is_sealed = self.status not in (self.StatusChoices.QUEUED, self.StatusChoices.STARTED)
+
+        return {
+            "total": total,
+            "succeeded": succeeded,
+            "failed": failed,
+            "running": running,
+            "pending": pending,
+            "skipped": skipped,
+            "noresults": noresults,
+            "percent": percent,
+            "output_size": output_size,
+            "is_sealed": is_sealed,
+        }
+
+    def retry_failed_archiveresults(self) -> int:
+        """Queue the parent Snapshot to rerun plugins with failed facts."""
+        plugins = list(
+            self.archiveresult_set.filter(status=ArchiveResult.StatusChoices.FAILED)
+            .exclude(plugin="")
+            .order_by("plugin")
+            .values_list("plugin", flat=True)
+            .distinct(),
+        )
+        if not plugins:
+            return 0
+        self.schedule_plugin_run(plugins)
+        return len(plugins)
+
+    # =========================================================================
+    # URL Helper Properties (migrated from Link schema)
+    # =========================================================================
+
+    @cached_property
+    def url_hash(self) -> str:
+        from hashlib import sha256
+
+        return sha256(self.url.encode()).hexdigest()[:8]
+
+    @cached_property
+    def scheme(self) -> str:
+        return self.url.split("://")[0]
+
+    @cached_property
+    def path(self) -> str:
+        parts = self.url.split("://", 1)
+        return "/" + parts[1].split("/", 1)[1] if len(parts) > 1 and "/" in parts[1] else "/"
+
+    @cached_property
+    def basename(self) -> str:
+        return self.path.split("/")[-1]
+
+    @cached_property
+    def extension(self) -> str:
+        basename = self.basename
+        return basename.split(".")[-1] if "." in basename else ""
+
+    @cached_property
+    def base_url(self) -> str:
+        return f"{self.scheme}://{self.domain}"
+
+    @cached_property
+    def is_static(self) -> bool:
+        static_extensions = {".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".mp4", ".mp3", ".wav", ".webm"}
+        return any(self.url.lower().endswith(ext) for ext in static_extensions)
+
+    @cached_property
+    def is_archived(self) -> bool:
+        cached_is_archived = self.__dict__.get("_is_archived_cached")
+        if cached_is_archived is not None:
+            return bool(cached_is_archived)
+
+        if self.downloaded_at or self.status == self.StatusChoices.SEALED:
+            return True
+
+        # WHY: DB-only. This is rendered per row in list views (snapshot grid);
+        # the old fallback stat'd ~10 legacy output paths per unfinished row,
+        # each a remote round trip on FUSE-mounted archive storage. A succeeded
+        # ArchiveResult is the indexed record of the same fact.
+        succeeded = self.archiveresult_set.model.StatusChoices.SUCCEEDED
+        prefetched = getattr(self, "_prefetched_objects_cache", {}).get("archiveresult_set")
+        if prefetched is not None:
+            return any(result.status == succeeded for result in prefetched)
+        return self.archiveresult_set.filter(status=succeeded).exists()
+
+    # =========================================================================
+    # Date/Time Properties (migrated from Link schema)
+    # =========================================================================
+
+    @cached_property
+    def bookmarked_date(self) -> str | None:
+        if self.bookmarked_at:
+            return self._ts_to_date_str(self.bookmarked_at)
+        if self.timestamp:
+            return str(self.timestamp)
+        return None
+
+    @cached_property
+    def downloaded_datestr(self) -> str | None:
+        return self._ts_to_date_str(self.downloaded_at) if self.downloaded_at else None
+
+    @cached_property
+    def archive_dates(self) -> list[datetime]:
+        return [result.start_ts for result in self.archiveresult_set.all() if result.start_ts]
+
+    @cached_property
+    def oldest_archive_date(self) -> datetime | None:
+        dates = self.archive_dates
+        return min(dates) if dates else None
+
+    @cached_property
+    def newest_archive_date(self) -> datetime | None:
+        dates = self.archive_dates
+        return max(dates) if dates else None
+
+    @cached_property
+    def num_outputs(self) -> int:
+        if "num_outputs_cached" in self.__dict__:
+            return int(self.__dict__["num_outputs_cached"] or 0)
+
+        prefetched_cache = self.__dict__.get("_prefetched_objects_cache", {})
+        if "archiveresult_set" in prefetched_cache:
+            return sum(1 for result in self.archiveresult_set.all() if result.status == "succeeded")
+
+        return self.archiveresult_set.filter(status="succeeded").count()
+
+    @cached_property
+    def num_failures(self) -> int:
+        if "num_failures_cached" in self.__dict__:
+            return int(self.__dict__["num_failures_cached"] or 0)
+
+        prefetched_cache = self.__dict__.get("_prefetched_objects_cache", {})
+        if "archiveresult_set" in prefetched_cache:
+            return sum(1 for result in self.archiveresult_set.all() if result.status == "failed")
+
+        return self.archiveresult_set.filter(status="failed").count()
+
+    # =========================================================================
+    # Output Path Methods (migrated from Link schema)
+    # =========================================================================
+
+    def latest_outputs(self, status: str | None = None) -> dict[str, Any]:
+        """Get the latest output that each plugin produced"""
+        from django.db.models import Q
+
+        from archivebox.plugins.discovery import get_plugins
+
+        latest: dict[str, Any] = {}
+        for plugin in get_plugins():
+            results = self.archiveresult_set.filter(plugin=plugin)
+            if status is not None:
+                results = results.filter(status=status)
+            # Filter for results with output_files or output_str
+            results = results.filter(Q(output_files__isnull=False) | ~Q(output_str="")).order_by("-start_ts")
+            result = results.first()
+            # Return embed_path() for backwards compatibility
+            latest[plugin] = result.embed_path() if result else None
+        return latest
+
+    def discover_outputs(
+        self,
+        include_filesystem_fallback: bool = True,
+        archive_results: list["ArchiveResult"] | None = None,
+        filesystem_index: dict | None = None,
+    ) -> list[dict]:
+        """Discover output paths; file availability is not result success.
+
+        Live cards must take succeeded/failed state from ArchiveResult.status.
+        A failed hook can leave useful partial files, and hooks/retries share
+        plugin directories, so an embeddable path or nonzero size is not proof
+        of success. Filesystem discovery also supports portable static exports;
+        it must not overwrite or replace the live database's lifecycle facts.
+
+        This includes partial files for browsing. get_html_details_context
+        separately admits successful DB results to the output cards.
+        """
+        from archivebox.misc.util import ts_to_date_str
+
+        ArchiveResult = self.archiveresult_set.model
+        snap_dir = Path(self.output_dir) if include_filesystem_fallback else None
+        outputs: list[dict] = []
+        seen: set[str] = set()
+
+        text_exts = (".json", ".jsonl", ".txt", ".csv", ".tsv", ".xml", ".yml", ".yaml", ".md", ".log")
+
+        def is_metadata_path(path: str | None) -> bool:
+            lower = (path or "").lower()
+            return lower.endswith(text_exts)
+
+        def is_compact_path(path: str | None) -> bool:
+            lower = (path or "").lower()
+            return lower.endswith(text_exts)
+
+        if filesystem_index is not None and not filesystem_index:
+            filesystem_index.update(ArchiveResult._scan_output_file_map(snap_dir))
+        hashes_index = filesystem_index if filesystem_index is not None else (self.hashes_index if include_filesystem_fallback else {})
+        if include_filesystem_fallback and not hashes_index and filesystem_index is None:
+            hashes_index = ArchiveResult._scan_output_file_map(snap_dir)
+        results = archive_results if archive_results is not None else self.archiveresult_set.all().order_by("start_ts")
+        for result in results:
+            output_file_map = result.output_file_map()
+            embed_path = result.embed_path_db(output_file_map=output_file_map)
+            if include_filesystem_fallback and embed_path not in hashes_index:
+                raw_output = str(result.output_str or "")
+                embed_path = raw_output if raw_output in hashes_index else None
+            if not embed_path and include_filesystem_fallback:
+                prefix = f"{result.plugin}/"
+                plugin_files = {path.removeprefix(prefix): meta for path, meta in hashes_index.items() if path.startswith(prefix)}
+                fallback = ArchiveResult._fallback_output_file_path(list(plugin_files), result.plugin, plugin_files)
+                embed_path = f"{prefix}{fallback}" if fallback else None
+            if not embed_path or embed_path.strip() in (".", "/", "./"):
+                continue
+            size = (
+                result.output_size
+                or sum(result._coerce_output_file_size(metadata.get("size")) for metadata in output_file_map.values())
+                or hashes_index.get(embed_path, {}).get("size")
+                or 0
+            )
+            outputs.append(
+                {
+                    "name": result.plugin,
+                    "path": embed_path,
+                    "ts": ts_to_date_str(result.end_ts),
+                    "size": size or 0,
+                    "is_metadata": is_metadata_path(embed_path),
+                    "is_compact": is_compact_path(embed_path),
+                    "result": result,
+                },
+            )
+            seen.add(result.plugin)
+
+        if hashes_index:
+            grouped_hash_outputs: dict[str, dict[str, dict[str, Any]]] = {}
+            ignored_roots = {"index.html", "index.json", "index.jsonl", "favicon.ico", "warc", "hashes"}
+            for rel_path, meta in hashes_index.items():
+                parts = Path(rel_path).parts
+                if len(parts) < 2:
+                    continue
+                root = parts[0]
+                if root.startswith(".") or root in seen or root in ignored_roots:
+                    continue
+                child_path = str(Path(*parts[1:]))
+                grouped_hash_outputs.setdefault(root, {})[child_path] = meta
+
+            fallback_ts = ts_to_date_str(self.downloaded_at or self.created_at)
+            for root, root_entries in grouped_hash_outputs.items():
+                fallback_path = ArchiveResult._fallback_output_file_path(list(root_entries.keys()), root, root_entries)
+                if not fallback_path or not (snap_dir / root / fallback_path).exists():
+                    continue
+                outputs.append(
+                    {
+                        "name": root,
+                        "path": f"{root}/{fallback_path}",
+                        "ts": fallback_ts,
+                        "size": sum(int(meta.get("size") or 0) for meta in root_entries.values() if not meta.get("is_dir")),
+                        "is_metadata": is_metadata_path(fallback_path),
+                        "is_compact": is_compact_path(fallback_path),
+                        "result": None,
+                    },
+                )
+                seen.add(root)
+
+        if not include_filesystem_fallback:
+            return outputs
+
+        embeddable_exts = {
+            "html",
+            "htm",
+            "mhtml",
+            "mht",
+            "pdf",
+            "txt",
+            "md",
+            "json",
+            "jsonl",
+            "csv",
+            "tsv",
+            "png",
+            "jpg",
+            "jpeg",
+            "gif",
+            "webp",
+            "svg",
+            "ico",
+            "mp4",
+            "webm",
+            "mp3",
+            "opus",
+            "ogg",
+            "wav",
+        }
+
+        for path, metadata in hashes_index.items():
+            entry = Path(path)
+            if len(entry.parts) != 1 or entry.name in ("index.html", "index.json", "favicon.ico"):
+                continue
+            if entry.suffix.lstrip(".").lower() not in embeddable_exts or entry.stem in seen:
+                continue
+            outputs.append(
+                {
+                    "name": entry.stem,
+                    "path": path,
+                    "ts": ts_to_date_str(self.downloaded_at or self.created_at),
+                    "size": metadata.get("size", 0),
+                    "is_metadata": is_metadata_path(path),
+                    "is_compact": is_compact_path(path),
+                    "result": None,
+                },
+            )
+            seen.add(entry.stem)
+
+        return outputs
+
+    # =========================================================================
+    # Serialization Methods
+    # =========================================================================
+
+    @property
+    def static_archive_path(self) -> str:
+        """Snapshot output path relative to the data root, for portable exports."""
+        try:
+            return Path(self.output_dir).relative_to(CONSTANTS.DATA_DIR).as_posix()
+        except ValueError:
+            return Path(self.output_dir).as_posix()
+
+    def to_dict(self, extended: bool = False, static_export: bool = False) -> dict[str, Any]:
+        """Convert Snapshot to a dictionary (replacement for Link._asdict())"""
+        from archivebox.core.routes_util import build_snapshot_detail_url, build_snapshot_index_path
+
+        archive_size = self.archive_size
+
+        result = {
+            "TYPE": "core.models.Snapshot",
+            "id": str(self.id),
+            "crawl_id": str(self.crawl_id),
+            "url": self.url,
+            "timestamp": self.timestamp,
+            "title": self.title,
+            "tags": sorted(tag.name for tag in self.tags.all()),
+            "downloaded_at": self.downloaded_at.isoformat() if self.downloaded_at else None,
+            "bookmarked_at": self.bookmarked_at.isoformat() if self.bookmarked_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "modified_at": self.modified_at.isoformat() if self.modified_at else None,
+            "retry_at": self.retry_at.isoformat() if self.retry_at else None,
+            "depth": self.depth,
+            "status": self.status,
+            "fs_version": self.fs_version,
+            # Computed properties
+            "domain": self.domain,
+            "scheme": self.scheme,
+            "base_url": self.base_url,
+            "path": self.path,
+            "basename": self.basename,
+            "extension": self.extension,
+            "is_static": self.is_static,
+            "is_archived": self.is_archived,
+            "archive_path": self.static_archive_path if static_export else self.archive_path_from_db,
+            "archive_url": (
+                build_snapshot_index_path(self.static_archive_path, prefix="./")
+                if static_export
+                else build_snapshot_detail_url(self.archive_path_from_db)
+            ),
+            "output_dir": self.output_dir,
+            "link_dir": self.output_dir,  # backwards compatibility alias
+            "archive_size": archive_size,
+            "output_size": archive_size,
+            "bookmarked_date": self.bookmarked_date,
+            "downloaded_datestr": self.downloaded_datestr,
+            "num_outputs": self.num_outputs,
+            "num_failures": self.num_failures,
+        }
+        return result
+
+    def to_json_str(self, indent: int = 4) -> str:
+        """Convert to JSON string (legacy method, use to_json() for dict)"""
+        return to_json(self.to_dict(extended=True), indent=indent)
+
+    def to_csv(self, cols: list[str] | None = None, separator: str = ",", ljust: int = 0) -> str:
+        """Convert to CSV string"""
+        data = self.to_dict()
+        cols = cols or ["timestamp", "is_archived", "url"]
+        invalid_cols = [col for col in dict.fromkeys(cols) if col not in data]
+        if invalid_cols:
+            supported_cols = ", ".join(sorted(data))
+            raise ValueError(f"Invalid CSV field(s): {', '.join(invalid_cols)}\nSupported CSV fields: {supported_cols}")
+        return separator.join(to_json(data[col], indent=None).ljust(ljust) for col in cols)
+
+    def write_json_details(self, out_dir: Path | str | None = None) -> None:
+        """Write JSON index file for this snapshot to its output directory"""
+        output_dir = Path(out_dir) if out_dir is not None else self.output_dir
+        path = output_dir / CONSTANTS.JSON_INDEX_FILENAME
+        atomic_write(str(path), self.to_dict(extended=True, static_export=True))
+
+    def get_html_details_context(
+        self,
+        request=None,
+        *,
+        static_export_dir: Path | None = None,
+        discover_files: bool = False,
+    ) -> dict[str, Any]:
+        """Build the one context used by both served and on-disk snapshot pages."""
+        from archivebox.config.common import get_request_config
+        from archivebox.core.permissions import discoverable_snapshots_queryset, get_snapshot_permissions
+        from archivebox.core.widgets import TagEditorWidget
+        from archivebox.misc.logging_util import printable_filesize
+        from archivebox.progressmonitor.views import progress_endpoint
+        from archivebox.plugins.output_groups import OUTPUT_GROUPS, order_snapshot_outputs, plugin_card_is_hidden, plugin_output_sizes
+
+        runtime_config = get_request_config(request) if request is not None else get_config()
+        self._runtime_config = runtime_config
+        snapshot_permissions = get_snapshot_permissions(self)
+        archive_results = list(self.archiveresult_set.all().order_by("start_ts"))
+        # WHY: cards, sizes and folder links share these freshly loaded rows.
+        # Normalize once per render, as list views do, without caching live
+        # runner-owned results or keeping metadata across subsequent renders.
+        for result in archive_results:
+            result._render_output_file_map = result.output_file_map()
+        tags = list(self.tags.all())
+        self.__dict__["_admin_archiveresults"] = archive_results
+        self.__dict__["_tags_str_cached"] = ",".join(sorted(tag.name for tag in tags))
+        self.__dict__["num_outputs_cached"] = sum(result.status == ArchiveResult.StatusChoices.SUCCEEDED for result in archive_results)
+        self.__dict__["num_failures_cached"] = sum(result.status == ArchiveResult.StatusChoices.FAILED for result in archive_results)
+        # WHY: the same Snapshot can render again after a hook finishes. Refresh
+        # the cached properties as well as their precomputed count inputs.
+        self.__dict__.pop("num_outputs", None)
+        self.__dict__.pop("num_failures", None)
+
+        # Static exports must reflect files that still exist even when the
+        # saved hash manifest is incomplete or stale.
+        filesystem_index = {} if discover_files or static_export_dir is not None else None
+        # Live discovery (every detail-page view) of a sealed snapshot reads its
+        # hashes manifest instead of walking the output dir, which on remote
+        # archive storage stat'd every captured file per view.
+        if discover_files and static_export_dir is None and self.status == self.StatusChoices.SEALED and self.hashes_index:
+            filesystem_index = dict(self.hashes_index)
+        outputs = [
+            output
+            for output in self.discover_outputs(
+                include_filesystem_fallback=static_export_dir is not None or filesystem_index is not None,
+                archive_results=archive_results,
+                filesystem_index=filesystem_index,
+            )
+            if (output.get("size") or 0) > 0
+            and not plugin_card_is_hidden(str(output.get("name") or ""))
+            # Files left by failed/started/noresults hooks remain browsable,
+            # but only the DB can authorize a successful live output card.
+            and (
+                output["result"].status == ArchiveResult.StatusChoices.SUCCEEDED
+                if output.get("result") is not None
+                else static_export_dir is not None
+            )
+        ]
+        if static_export_dir is not None:
+
+            def static_output_exists(output: dict[str, Any]) -> bool:
+                raw_path = str(output.get("path") or "")
+                if not raw_path:
+                    return False
+                output_path = Path(raw_path)
+                return not output_path.is_absolute() and ".." not in output_path.parts and (static_export_dir / output_path).exists()
+
+            outputs = [output for output in outputs if static_output_exists(output)]
+            # A snapshot's index.jsonl is a manifest, not another captured
+            # output card. Preserve it as the preview fallback only when the
+            # manifest is the snapshot's sole available output.
+            if any(output.get("path") != "index.jsonl" for output in outputs):
+                outputs = [output for output in outputs if output.get("path") != "index.jsonl"]
+        outputs_by_name: dict[str, dict[str, Any]] = {}
+        result_ids_by_name: dict[str, list[str]] = {}
+        for output in outputs:
+            if output.get("result"):
+                result_ids_by_name.setdefault(output["name"], []).append(str(output["result"].id))
+            current = outputs_by_name.get(output["name"])
+            if current is None or (output.get("size") or 0) > (current.get("size") or 0):
+                outputs_by_name[output["name"]] = output
+        # Multiple hooks can report the same files; count each path once per
+        # plugin. Retain every result ID for the existing delete action.
+        output_sizes = plugin_output_sizes(archive_results)
+        for name, output in outputs_by_name.items():
+            output["result_ids"] = ",".join(result_ids_by_name.get(name, ()))
+            output["folder_path"] = (
+                output["result"].output_folder_path() if output.get("result") is not None else str(Path(str(output["path"])).parent)
+            )
+            if output["folder_path"] == ".":
+                output["folder_path"] = ""
+            if name in output_sizes:
+                output["size"] = output_sizes[name]
+
+        hash_index = filesystem_index if filesystem_index is not None else (self.hashes_index if static_export_dir is not None else {})
+        loose_items, failed_items = self.get_detail_page_auxiliary_items(
+            outputs,
+            archive_results=archive_results,
+            hashes_index=hash_index,
+        )
+        ordered_outputs = order_snapshot_outputs(list(outputs_by_name.values()))
+        best_result = ordered_outputs[0] if ordered_outputs else {"path": "about:blank", "result": None}
+        # Start with a responsive saved document, not a screenshot covering a
+        # replay that may never work in an embedded browser. Card ordering stays
+        # unchanged; the browser can promote WACZ only after it actually loads.
+        best_result = next(
+            (
+                outputs_by_name[name]
+                for name in (
+                    "singlefile",
+                    "chrome_extension_singlefile",
+                    "chrome_mhtml",
+                    "screenshot",
+                    "chrome_extension_screenshot",
+                    "chrome_extension_viewport",
+                )
+                if name in outputs_by_name
+            ),
+            best_result,
+        )
+
+        archive_dates = [result.start_ts for result in archive_results if result.start_ts]
+        output_size = sum(int(output.get("size") or 0) for output in ordered_outputs)
+        has_outputs = bool(ordered_outputs)
+        is_archived = has_outputs or self.status == self.StatusChoices.SEALED
+        snapshot_status = str(self.status or "").lower()
+        status_label_by_state = {
+            "queued": ("queued", "info"),
+            "started": ("running", "warning"),
+            "paused": ("paused", "default"),
+            "sealed": ("archived", "success"),
+        }
+        if has_outputs:
+            status_label, status_color = ("archived", "success") if is_archived else ("partial", "warning")
+        else:
+            status_label, status_color = status_label_by_state.get(snapshot_status, ("not yet archived", "danger"))
+
+        related_snapshots = list(
+            discoverable_snapshots_queryset(request, type(self).objects.filter(url=self.url).exclude(id=self.id))
+            .select_related("crawl__created_by")
+            .only(
+                "id",
+                "url",
+                "timestamp",
+                "fs_version",
+                "bookmarked_at",
+                "created_at",
+                "downloaded_at",
+                "output_size",
+                "crawl__created_by__username",
+            )
+            .order_by("-bookmarked_at", "-created_at", "-timestamp"),
+        )
+        url_snapshots = [*related_snapshots, self]
+        url_snapshots.sort(
+            key=lambda snapshot: snapshot.bookmarked_at or snapshot.created_at or snapshot.downloaded_at or timezone.now(),
+            reverse=True,
+        )
+        related_years_map: dict[int, list[Snapshot]] = {}
+        for snapshot in url_snapshots:
+            snapshot_date = snapshot.bookmarked_at or snapshot.created_at or snapshot.downloaded_at
+            if snapshot_date:
+                related_years_map.setdefault(snapshot_date.year, []).append(snapshot)
+        related_years = []
+        for year, snapshots in related_years_map.items():
+            snapshots.sort(
+                key=lambda snapshot: snapshot.bookmarked_at or snapshot.created_at or snapshot.downloaded_at or timezone.now(),
+                reverse=True,
+            )
+            related_years.append(
+                {
+                    "year": year,
+                    "latest": snapshots[0],
+                    "snapshots": snapshots,
+                    "selected_date": (self.bookmarked_at or self.created_at or self.downloaded_at) if self in snapshots else None,
+                },
+            )
+        related_years.sort(key=lambda item: item["year"])
+
+        warc_path = next(
+            (rel_path for rel_path in hash_index if rel_path.startswith("warc/") and ".warc" in Path(rel_path).name),
+            "warc/",
+        )
+        user = getattr(request, "user", None)
+        # The parent-domain hint is only a presentation bit for web.*/snap-*;
+        # it never authorizes deletion. The X button navigates to admin.*,
+        # where the host-only session and CSRF checks guard the real action.
+        can_delete_outputs = bool(
+            static_export_dir is None
+            and request is not None
+            and (
+                (user and user.is_authenticated and user.is_active and user.is_superuser)
+                or request.COOKIES.get("archivebox_admin_logged_in") == "1"
+            ),
+        )
+        tag_widget = TagEditorWidget()
+        return {
+            "id": str(self.id),
+            "snapshot_id": str(self.id),
+            "progress_endpoint": progress_endpoint("snapshot", self.id) if request is not None else "",
+            "progress_auto_expand": snapshot_status in {"queued", "started", "paused"},
+            "url": self.url,
+            "archive_path": self.archive_path_from_db,
+            "title": htmldecode(self.resolved_title or (self.base_url if is_archived else "Not yet archived...")),
+            "extension": self.extension or "html",
+            "tags": self.tags_str() or "untagged",
+            "size": printable_filesize(output_size) if output_size else "—",
+            "status": status_label,
+            "status_color": status_color,
+            "snapshot_state": snapshot_status,
+            "has_outputs": has_outputs,
+            "snapshot_permissions": snapshot_permissions,
+            "snapshot_permissions_icon": {"public": "👥", "unlisted": "🔗", "private": "🔒"}.get(snapshot_permissions, "👥"),
+            "bookmarked_date": self.bookmarked_date,
+            "downloaded_datestr": self.downloaded_datestr,
+            "num_outputs": self.num_outputs,
+            "num_failures": self.num_failures,
+            "oldest_archive_date": ts_to_date_str(min(archive_dates) if archive_dates else None),
+            "warc_path": warc_path,
+            "archiveresults": ordered_outputs,
+            "output_groups": [{"id": group_id, "label": label} for group_id, label, _ in OUTPUT_GROUPS],
+            "best_result": best_result,
+            "snapshot": self,
+            "CONFIG": runtime_config,
+            "url_snapshots": url_snapshots,
+            "related_years": related_years,
+            "loose_items": loose_items,
+            "failed_items": failed_items,
+            "can_delete_outputs": can_delete_outputs,
+            "title_tags": [{"name": tag.name, "style": tag_widget._tag_style(tag.name)} for tag in sorted(tags, key=lambda tag: tag.name)],
+            "STATIC_EXPORT": static_export_dir is not None,
+            "STATIC_EXPORT_DIR": static_export_dir,
+        }
+
+    def write_html_details(self, out_dir: Path | str | None = None) -> None:
+        """Write the unified snapshot detail page with portable filesystem URLs."""
+        from django.template.loader import render_to_string
+
+        output_dir = Path(out_dir) if out_dir is not None else self.output_dir
+        output_dir.mkdir(parents=True, exist_ok=True)
+        context = self.get_html_details_context(static_export_dir=output_dir)
+        rendered_html = render_to_string("core/snapshot.html", context)
+        atomic_write(str(output_dir / CONSTANTS.HTML_INDEX_FILENAME), rendered_html)
+
+    # =========================================================================
+    # Helper Methods
+    # =========================================================================
+
+    def get_detail_page_auxiliary_items(
+        self,
+        outputs: list[dict] | None = None,
+        archive_results: list["ArchiveResult"] | None = None,
+        hashes_index: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        if outputs is None:
+            outputs = self.discover_outputs(include_filesystem_fallback=True)
+        accounted_entries: set[str] = set()
+        for output in outputs:
+            output_name = str(output.get("name") or "")
+            if output_name:
+                accounted_entries.add(output_name)
+            output_path = str(output.get("path") or "")
+            if not output_path:
+                continue
+            parts = Path(output_path).parts
+            if parts:
+                accounted_entries.add(parts[0])
+
+        ignore_names = {".DS_Store", "index.html", "index.json", "index.jsonl", "favicon.ico"}
+        loose_items: list[dict[str, object]] = []
+        hashes_index = self.hashes_index if hashes_index is None else hashes_index
+        if hashes_index:
+            grouped: dict[str, dict[str, object]] = {}
+            for rel_path, meta in hashes_index.items():
+                parts = Path(rel_path).parts
+                if not parts:
+                    continue
+                root = parts[0]
+                if root.startswith(".") or root in ignore_names or root in accounted_entries:
+                    continue
+                entry = grouped.setdefault(
+                    root,
+                    {
+                        "name": root,
+                        "path": root,
+                        "is_dir": len(parts) > 1 or bool(meta.get("is_dir")),
+                        "size": 0,
+                    },
+                )
+                entry["is_dir"] = bool(entry.get("is_dir")) or len(parts) > 1 or bool(meta.get("is_dir"))
+                entry["size"] = int(entry.get("size") or 0) + int(meta.get("size") or 0)
+            loose_items = sorted(grouped.values(), key=lambda item: str(item["name"]).lower())
+
+        ArchiveResult = self.archiveresult_set.model
+        failed_items: list[dict[str, object]] = []
+        seen_failed: set[str] = set()
+        results = archive_results if archive_results is not None else self.archiveresult_set.all().order_by("start_ts")
+        for result in results:
+            if result.status != ArchiveResult.StatusChoices.FAILED:
+                continue
+            root = str(result.plugin or "").strip()
+            if not root or root in seen_failed:
+                continue
+            seen_failed.add(root)
+            failed_items.append(
+                {
+                    "name": f"{get_plugin_name(root)} ({result.status})",
+                    "path": root,
+                    "is_dir": True,
+                    "size": int(result.output_size or 0),
+                },
+            )
+
+        return loose_items, failed_items
+
+    @staticmethod
+    def _ts_to_date_str(dt: datetime | None) -> str | None:
+        return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
+
+
+class ArchiveResult(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithNotes):
+    objects = PagedQuerySet.as_manager()
+
+    class StatusChoices(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        STARTED = "started", "Started"
+        PAUSED = "paused", "Paused"
+        BACKOFF = "backoff", "Waiting to retry"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+        NORESULTS = "noresults", "No Results"
+
+    INITIAL_STATE = StatusChoices.QUEUED
+    ACTIVE_STATE = StatusChoices.STARTED
+    FINAL_STATES = (
+        StatusChoices.SUCCEEDED,
+        StatusChoices.FAILED,
+        StatusChoices.SKIPPED,
+        StatusChoices.NORESULTS,
+    )
+    FINAL_OR_ACTIVE_STATES = (*FINAL_STATES, ACTIVE_STATE)
+    delete_after_final_statuses = FINAL_STATES
+
+    @classmethod
+    def normalize_status(cls, status: str | None) -> str:
+        return {
+            "success": cls.StatusChoices.SUCCEEDED,
+            "succeded": cls.StatusChoices.SUCCEEDED,
+            "succeeded": cls.StatusChoices.SUCCEEDED,
+            "failed": cls.StatusChoices.FAILED,
+            "skipped": cls.StatusChoices.SKIPPED,
+            "noresults": cls.StatusChoices.NORESULTS,
+            "queued": cls.StatusChoices.QUEUED,
+            "started": cls.StatusChoices.STARTED,
+            "paused": cls.StatusChoices.PAUSED,
+            "backoff": cls.StatusChoices.BACKOFF,
+        }.get(str(status or "").strip().lower(), cls.StatusChoices.FAILED)
+
+    @classmethod
+    def get_or_create_by_hook(
+        cls,
+        snapshot: Snapshot,
+        plugin: str,
+        hook_name: str,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+    ) -> tuple["ArchiveResult", bool]:
+        lookup = {"snapshot": snapshot, "plugin": plugin, "hook_name": hook_name}
+        result = cls.objects.filter(**lookup).first()
+        if result:
+            return result, False
+        try:
+            return cls.objects.create(**lookup, **(defaults or {})), True
+        except IntegrityError:
+            result = cls.objects.filter(**lookup).first()
+            if result is None:
+                raise
+            return result, False
+
+    @staticmethod
+    def output_files_upload_complete(output_files: dict[str, dict[str, Any]]) -> bool:
+        if not output_files:
+            return False
+        for metadata in output_files.values():
+            upload = metadata.get("upload") if isinstance(metadata, dict) else None
+            if isinstance(upload, dict) and upload.get("chunked") and not upload.get("complete"):
+                return False
+        return True
+
+    @classmethod
+    def get_plugin_choices(cls):
+        """Get plugin choices from discovered hooks (for forms/admin)."""
+        plugins = [get_plugin_name(e) for e in get_plugins()]
+        return tuple((e, e) for e in plugins)
+
+    @classmethod
+    def snapshot_count_subquery(cls, *, status: str | None = None, outer_ref: str = "pk") -> QuerySet:
+        """Return a scalar subquery counting ArchiveResults for one outer Snapshot.
+
+        Use this instead of filtered join aggregates for per-row Snapshot counts:
+        the scalar form lets SQLite probe the covering ``(snapshot_id, status)``
+        or ``(status, snapshot_id)`` indexes once per visible Snapshot row,
+        instead of joining and grouping the whole candidate Snapshot queryset.
+        """
+        qs = cls.objects.filter(snapshot_id=models.OuterRef(outer_ref))
+        if status is not None:
+            qs = qs.filter(status=status)
+        return qs.order_by().values("snapshot_id").annotate(count=models.Count("*")).values("count")
+
+    @classmethod
+    def snapshot_half_count_subquery(cls, *, outer_ref: str = "snapshot_id") -> QuerySet:
+        return (
+            cls.objects.filter(snapshot_id=models.OuterRef(outer_ref))
+            .order_by()
+            .values("snapshot_id")
+            .annotate(half=models.Count("*") / models.Value(2))
+            .values("half")
+        )
+
+    @classmethod
+    def snapshot_count_expr(cls, *, status: str | None = None, outer_ref: str = "pk"):
+        return Coalesce(
+            models.Subquery(cls.snapshot_count_subquery(status=status, outer_ref=outer_ref), output_field=models.IntegerField()),
+            models.Value(0),
+        )
+
+    @classmethod
+    def status_counts(cls, queryset: QuerySet | None = None, statuses: Iterable[str] | None = None) -> dict[str, int]:
+        """Count requested statuses with separate indexed COUNT probes."""
+        qs = queryset if queryset is not None else cls.objects.all()
+        return {status: qs.filter(status=status).count() for status in (statuses or cls.StatusChoices.values)}
+
+    @classmethod
+    def snapshot_ids_with_majority_status(cls, status: str | Iterable[str]) -> QuerySet:
+        """Return Snapshot IDs where more than half of ArchiveResults have ``status``.
+
+        Start from ArchiveResult.status for every majority-status filter. The
+        ``(status, snapshot_id)`` index keeps the plan predictable even when a
+        user's collection has an unusual status distribution.
+        """
+        statuses = tuple(status) if not isinstance(status, str) else (status,)
+        total_half = UngroupedSubquery(cls.snapshot_half_count_subquery(outer_ref="snapshot_id"), output_field=models.IntegerField())
+        return (
+            cls.objects.filter(status__in=statuses)
+            .order_by()
+            .values("snapshot_id")
+            .annotate(
+                matching_results=models.Count("*"),
+                total_half=total_half,
+            )
+            .filter(matching_results__gt=models.F("total_half"))
+            .values("snapshot_id")
+        )
+
+    # UUID primary key (migrated from integer in 0029)
+    id = CompactUUIDField(primary_key=True, default=uuid7, editable=False, unique=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    modified_at = models.DateTimeField(auto_now=True)
+
+    snapshot: Snapshot = models.ForeignKey(Snapshot, on_delete=models.CASCADE)  # type: ignore
+    # No choices= constraint - plugin names come from plugin system and can be any string
+    plugin = models.CharField(max_length=32, blank=False, null=False, db_index=True, default="")
+    hook_name = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Full filename of the hook that executed (e.g., on_Snapshot__50_wget.py)",
+    )
+
+    # Process FK - tracks execution details (cmd, pwd, stdout, stderr, etc.)
+    # Added POST-v0.9.0, will be added in a separate migration
+    process = models.OneToOneField(
+        "machine.Process",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="archiveresult",
+        help_text="Process execution details for this archive result",
+    )
+
+    # New output fields (replacing old 'output' field)
+    output_str = models.TextField(blank=True, default="", help_text="Human-readable output summary")
+    output_json = models.JSONField(null=True, blank=True, default=None, help_text="Structured metadata (headers, redirects, etc.)")
+    output_files = models.JSONField(default=dict, help_text="Dict of {relative_path: {metadata}}")
+    output_size = models.BigIntegerField(default=0, help_text="Total bytes of all output files")
+    output_mimetypes = models.CharField(max_length=512, blank=True, default="", help_text="CSV of mimetypes sorted by size")
+
+    start_ts = models.DateTimeField(default=None, null=True, blank=True)
+    end_ts = models.DateTimeField(default=None, null=True, blank=True)
+
+    status = models.CharField(max_length=16, choices=StatusChoices.choices, default=StatusChoices.QUEUED, db_index=True)
+    retry_at = models.DateTimeField(default=None, null=True, blank=True, db_index=True)
+    notes = models.TextField(blank=True, null=False, default="")
+    # output_dir is computed via @property from snapshot.output_dir / plugin
+
+    snapshot_id: uuid.UUID
+    process_id: uuid.UUID | None
+
+    class Meta(
+        ModelWithDeleteAfter.Meta,
+        ModelWithOutputDir.Meta,
+        ModelWithNotes.Meta,
+    ):
+        app_label = "core"
+        verbose_name = "Archive Result"
+        verbose_name_plural = "Archive Results"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(fields=["snapshot", "status"], name="archiveresult_snap_status_idx"),
+            models.Index(fields=["status", "snapshot"], name="archiveresult_status_snap_idx"),
+            models.Index(fields=["-start_ts", "-id"], name="archiveresult_start_idx"),
+        ]
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(fields=["snapshot", "plugin", "hook_name"], name="unique_archiveresult_per_snapshot_hook"),
+        ]
+
+    def __str__(self):
+        return f"[{self.id}] {self.snapshot.url[:64]} -> {self.plugin}"
+
+    @staticmethod
+    def _format_output_line_for_display(line: str) -> str:
+        raw_line = str(line or "")
+        stripped = raw_line.strip()
+        if not stripped or "://" in stripped or not stripped.startswith(("/", "~/")):
+            return raw_line
+        try:
+            data_dir = CONSTANTS.DATA_DIR.expanduser().resolve(strict=False)
+            rel_path = Path(stripped).expanduser().resolve(strict=False).relative_to(data_dir)
+        except (OSError, ValueError):
+            return raw_line
+        return f"{raw_line[: len(raw_line) - len(raw_line.lstrip())]}./{rel_path}{raw_line[len(raw_line.rstrip()) :]}"
+
+    def output_str_for_display(self) -> str:
+        return "\n".join(self._format_output_line_for_display(line) for line in str(self.output_str or "").splitlines())
+
+    def get_delete_after_config_value(self):
+        snapshot = self.snapshot
+        from archivebox.config.common import resolve_delete_after_config_value
+
+        return resolve_delete_after_config_value(snapshot.config, snapshot.crawl.config)
+
+    @classmethod
+    def missing_delete_at_candidates(cls):
+        return (
+            cls.objects.filter(delete_at__isnull=True)
+            .filter(Q(snapshot__config__has_key="DELETE_AFTER") | Q(snapshot__crawl__config__has_key="DELETE_AFTER"))
+            .select_related("snapshot__crawl")
+            .only("id", "created_at", "delete_at", "snapshot__config", "snapshot__crawl__config")
+        )
+
+    @property
+    def created_by(self):
+        """Convenience property to access the user who created this archive result via its snapshot's crawl."""
+        return self.snapshot.crawl.created_by
+
+    def to_json(self, *, snapshot_output_dir: Path | None = None) -> dict:
+        """
+        Convert ArchiveResult model instance to a JSON-serializable dict.
+        """
+        from archivebox.config import VERSION
+
+        process = self.process_record
+        pwd = (
+            process.pwd
+            if process and process.pwd
+            else str((snapshot_output_dir / self.plugin) if snapshot_output_dir is not None else self.output_dir)
+        )
+        cmd = process.cmd if process else []
+        cmd_version = process.cmd_version if process else ""
+
+        record = {
+            "type": "ArchiveResult",
+            "schema_version": VERSION,
+            "id": str(self.id),
+            "snapshot_id": str(self.snapshot_id),
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "modified_at": self.modified_at.isoformat() if self.modified_at else None,
+            "plugin": self.plugin,
+            "hook_name": self.hook_name,
+            "status": self.status,
+            "output_str": self.output_str,
+            "start_ts": self.start_ts.isoformat() if self.start_ts else None,
+            "end_ts": self.end_ts.isoformat() if self.end_ts else None,
+        }
+        # Include optional fields if set
+        if self.output_json:
+            record["output_json"] = self.output_json
+        if self.output_files:
+            record["output_files"] = self.output_files
+        if self.output_size:
+            record["output_size"] = self.output_size
+        if self.output_mimetypes:
+            record["output_mimetypes"] = self.output_mimetypes
+        if pwd:
+            record["pwd"] = pwd
+        if cmd:
+            record["cmd"] = cmd
+        if cmd_version:
+            record["cmd_version"] = cmd_version
+        if process:
+            record["process_id"] = str(process.id)
+        return record
+
+    @staticmethod
+    def from_json(record: dict[str, Any], overrides: dict[str, Any] | None = None):
+        """
+        Create/update ArchiveResult from JSON dict.
+
+        Args:
+            record: JSON dict with 'snapshot_id', 'plugin', etc.
+            overrides: Optional dict of field overrides
+
+        Returns:
+            ArchiveResult instance or None
+        """
+        snapshot_id = record.get("snapshot_id")
+        plugin = record.get("plugin")
+
+        if not snapshot_id or not plugin:
+            return None
+
+        # Try to get existing by ID first
+        result_id = record.get("id")
+        if result_id:
+            try:
+                return ArchiveResult.objects.get(id=result_id)
+            except ArchiveResult.DoesNotExist:
+                pass
+
+        # Get or create by the durable scheduler identity. Hooks in one plugin
+        # share an output directory, while retries update only their exact row.
+        try:
+            snapshot = Snapshot.objects.get(id=snapshot_id)
+
+            result, _ = ArchiveResult.get_or_create_by_hook(
+                snapshot,
+                plugin,
+                record.get("hook_name", ""),
+                defaults={
+                    "status": record.get("status", "queued"),
+                    "output_str": record.get("output_str", ""),
+                },
+            )
+            return result
+        except Snapshot.DoesNotExist:
+            return None
+
+    def save(self, *args, **kwargs):
+        is_new = self._state.adding
+        update_fields = kwargs.get("update_fields")
+        refresh_snapshot_size = (
+            is_new
+            or update_fields is None
+            or "output_size" in update_fields
+            or "snapshot" in update_fields
+            or "snapshot_id" in update_fields
+        )
+        old_snapshot_id = None
+        old_output_size = 0
+        if refresh_snapshot_size and not is_new:
+            old_values = type(self).objects.filter(pk=self.pk).values("snapshot_id", "output_size").first()
+            if old_values:
+                old_snapshot_id = old_values["snapshot_id"]
+                old_output_size = int(old_values["output_size"] or 0)
+
+        # ArchiveResult rows are updated on every plugin event. Resolving
+        # DELETE_AFTER here is deceptively expensive because the effective
+        # value lives on Snapshot/Crawl config, so a save of an already-loaded
+        # result can still materialize parent objects and parse config. The
+        # orchestrator owns the repair pass for these rows instead: it fills
+        # missing delete_at values from fresh Snapshot/Crawl config when the
+        # queue is idle, outside the hook-result write hot path.
+        # Skip ModelWithOutputDir.save() to avoid creating index.json in plugin directories
+        # Call the Django Model.save() directly instead
+        models.Model.save(self, *args, **kwargs)
+        if refresh_snapshot_size:
+            current_snapshot_id = self.snapshot_id
+            snapshot_ids = {snapshot_id for snapshot_id in (old_snapshot_id, current_snapshot_id) if snapshot_id}
+            current_output_size = int(self.output_size or 0)
+            if len(snapshot_ids) > 1:
+                # Moving an ArchiveResult between Snapshots is rare and cannot
+                # be represented as a single delta on one parent row. Keep the
+                # conservative aggregate fallback for that shape.
+                transaction.on_commit(lambda: type(self).refresh_snapshot_output_sizes(snapshot_ids))
+            elif current_snapshot_id:
+                # Hook-result projection updates ArchiveResult rows at very
+                # high frequency during indexing. Re-aggregating every sibling
+                # row for the parent Snapshot on each save turns those short
+                # writes into a table-scan hot path. For the common case where
+                # the result stays attached to the same Snapshot, the persisted
+                # parent total is exactly the old total plus this row's size
+                # delta; F() keeps that update atomic with concurrent result
+                # saves for other plugins on the same Snapshot.
+                size_delta = current_output_size if is_new else current_output_size - old_output_size
+                if size_delta:
+                    transaction.on_commit(
+                        lambda: Snapshot.objects.filter(pk=current_snapshot_id).update(
+                            output_size=F("output_size") + size_delta,
+                            modified_at=timezone.now(),
+                        ),
+                    )
+
+    def safe_update(self, update_fields: Mapping[str, Any], *, refresh: bool = True) -> bool:
+        """Compare-and-swap one loaded ArchiveResult without opening a transaction."""
+        expected_modified_at = self.modified_at
+        previous_output_size = int(self.output_size or 0)
+        values = dict(update_fields)
+        values.setdefault("modified_at", timezone.now())
+        updated = type(self).objects.filter(pk=self.pk, modified_at=expected_modified_at).update(**values)
+        if updated == 1:
+            for field, value in values.items():
+                setattr(self, field, value)
+            if "output_size" in values:
+                size_delta = int(values["output_size"] or 0) - previous_output_size
+                if size_delta:
+                    Snapshot.objects.filter(pk=self.snapshot_id).update(
+                        output_size=F("output_size") + size_delta,
+                        modified_at=timezone.now(),
+                    )
+        if refresh:
+            try:
+                self.refresh_from_db()
+            except type(self).DoesNotExist:
+                pass
+        return updated == 1
+
+    def schedule_delete_cleanup(self, *, using: str | None = None) -> None:
+        """Remove shared plugin output and refresh persisted Snapshot metadata after commit."""
+        snapshot_id = self.snapshot_id
+        plugin = self.plugin
+        paths = self.validate_output_paths_for_delete(self.output_paths_for_delete())
+
+        def cleanup() -> None:
+            results = type(self).objects.using(using) if using else type(self).objects
+            if not results.filter(snapshot_id=snapshot_id, plugin=plugin).exists():
+                type(self).delete_output_paths(paths)
+            type(self).refresh_snapshot_output_sizes({snapshot_id})
+            snapshot = Snapshot.objects.filter(pk=snapshot_id).first()
+            if snapshot:
+                snapshot.write_index_jsonl()
+
+        transaction.on_commit(cleanup, using=using)
+
+    @staticmethod
+    def refresh_snapshot_output_sizes(snapshot_ids):
+        for snapshot_id in snapshot_ids:
+            total_size = ArchiveResult.objects.filter(snapshot_id=snapshot_id).aggregate(total_size=Sum("output_size"))["total_size"] or 0
+            Snapshot.objects.filter(pk=snapshot_id).update(
+                output_size=total_size,
+                modified_at=timezone.now(),
+            )
+
+    @cached_property
+    def snapshot_dir(self):
+        return Path(self.snapshot.output_dir)
+
+    @cached_property
+    def url(self):
+        return self.snapshot.url
+
+    @property
+    def api_url(self) -> str:
+        return str(reverse_lazy("api-1:get_archiveresult", args=[self.id]))
+
+    def get_absolute_url(self):
+        from archivebox.core.routes_util import build_snapshot_detail_path
+
+        return build_snapshot_detail_path(self.snapshot.archive_path_from_db, output_path=self.plugin)
+
+    @property
+    def is_paused(self) -> bool:
+        return self.status == self.StatusChoices.PAUSED
+
+    @staticmethod
+    def _normalize_output_files(raw_output_files: Any) -> dict[str, dict[str, Any]]:
+        from abx_dl.output_files import OutputManifest
+
+        return OutputManifest.from_value(raw_output_files).as_mapping()
+
+    @staticmethod
+    def _coerce_output_file_size(value: Any) -> int:
+        try:
+            return max(int(value or 0), 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def output_file_map(self) -> dict[str, dict[str, Any]]:
+        # Views opt into this cache on their read-only, request-local rows.
+        # Runner-owned results must still reflect metadata changed during a hook.
+        if "_render_output_file_map" in self.__dict__:
+            return self._render_output_file_map
+        return self._normalize_output_files(self.output_files)
+
+    def output_file_paths(self) -> list[str]:
+        return list(self.output_file_map().keys())
+
+    def output_file_path(
+        self,
+        path: str,
+        output_file_map: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        """Resolve an output_files key to its snapshot-relative path."""
+        output_file_map = output_file_map if output_file_map is not None else self.output_file_map()
+        return self._resolve_output_file_path(self.plugin, path, output_file_map)
+
+    @staticmethod
+    def _resolve_output_file_path(plugin: str, path: str, output_file_map: dict[str, dict[str, Any]]) -> str | None:
+        requested_path = str(path or "")
+        if not requested_path or requested_path.startswith("/") or ".." in Path(requested_path).parts:
+            return None
+
+        plugin_relative_path = requested_path.removeprefix(f"{plugin}/")
+        plugin_path = f"{plugin}/{plugin_relative_path}"
+        for candidate in dict.fromkeys((requested_path, plugin_relative_path, plugin_path)):
+            file_info = output_file_map.get(candidate)
+            if not isinstance(file_info, dict):
+                continue
+            if file_info.get("root_relative"):
+                return candidate.removeprefix(f"{plugin}/")
+            return candidate if candidate.startswith(f"{plugin}/") else f"{plugin}/{candidate}"
+        return None
+
+    def update_output_metadata_from_filesystem(self, snapshot_dir: Path | None = None, save: bool = True, full_scan: bool = False) -> bool:
+        from abx_dl.output_files import OutputManifest, output_file_from_path
+
+        # Running and cancelled attempts have no new capture outcome to hydrate.
+        # Shared plugin directories may contain another hook's or an earlier
+        # attempt's files; only a new result event may replace this row's output.
+        if self.status in {self.StatusChoices.QUEUED, self.StatusChoices.STARTED, self.StatusChoices.SKIPPED}:
+            return False
+        if self.plugin == "title":
+            return False
+
+        snapshot_dir = Path(snapshot_dir or self.snapshot.output_dir)
+        exclude_names = {"stdout.log", "stderr.log", "process.pid", "hook.pid", "listener.pid"}
+        output_files: dict[str, dict[str, Any]] = {}
+
+        def add_file(file_path: Path, rel_path: str, *, root_relative: bool = False) -> None:
+            try:
+                if not file_path.is_file() or file_path.name in exclude_names:
+                    return
+            except OSError:
+                return
+            metadata = output_file_from_path(file_path, relative_to=file_path.parent).model_dump(exclude={"path"})
+            if root_relative:
+                metadata["root_relative"] = True
+            output_files[rel_path] = metadata
+
+        for raw_line in str(self.output_str or "").splitlines():
+            raw_output = raw_line.strip().lstrip("/")
+            if not raw_output or raw_output in {".", "./", "/"} or "://" in raw_output or raw_output.startswith("/"):
+                continue
+            if not self._looks_like_output_path(raw_output, self.plugin):
+                continue
+
+            raw_path = Path(raw_output)
+            if raw_output.startswith(f"{self.plugin}/"):
+                plugin_relative = raw_output.removeprefix(f"{self.plugin}/")
+                add_file(snapshot_dir / raw_output, plugin_relative)
+            elif len(raw_path.parts) == 1:
+                add_file(snapshot_dir / self.plugin / raw_output, raw_output)
+                add_file(snapshot_dir / raw_output, raw_output, root_relative=True)
+            else:
+                add_file(snapshot_dir / self.plugin / raw_output, raw_output)
+                add_file(snapshot_dir / raw_output, raw_output, root_relative=True)
+
+        plugin_dir = snapshot_dir / self.plugin
+        if (full_scan or not output_files) and plugin_dir.is_dir():
+            output_files = OutputManifest.scan(plugin_dir, containment_root=snapshot_dir).as_mapping()
+
+        if not output_files:
+            return False
+
+        manifest = OutputManifest.from_value(output_files)
+        total_size = manifest.total_size
+        output_mimetypes = ",".join(manifest.mimetypes)
+        if self.output_files == output_files and self.output_size == total_size and self.output_mimetypes == output_mimetypes:
+            return False
+
+        self.output_files = output_files
+        self.output_size = total_size
+        self.output_mimetypes = output_mimetypes
+        self.modified_at = timezone.now()
+        if save:
+            self.save(update_fields=["output_files", "output_size", "output_mimetypes", "modified_at"])
+        return True
+
+    @staticmethod
+    def _looks_like_output_path(raw_output: str | None, plugin_name: str | None = None) -> bool:
+        value = str(raw_output or "").strip()
+        if value in ("", ".", "./", "/"):
+            return False
+        if plugin_name and value.startswith(f"{plugin_name}/"):
+            return True
+        if Path(value).is_absolute():
+            return True
+        if Path(value).suffix:
+            return True
+        if "/" in value and "\\" not in value and " " not in value:
+            left, _, right = value.partition("/")
+            if left and right and all(ch.isalnum() or ch in "+-." for ch in left + right):
+                return False
+        return False
+
+    @staticmethod
+    def _fallback_output_file_path(
+        output_file_paths: Sequence[str],
+        plugin_name: str | None = None,
+        output_file_map: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        ignored = {"stdout.log", "stderr.log", "hook.pid", "listener.pid"}
+        # Responses/wget manifests can contain thousands of paths. Parse each
+        # once instead of rebuilding Path objects for every preferred filename
+        # and extension group, each time a list row selects a preview. Keys are
+        # normalized relative POSIX paths, so plain string splitting yields
+        # Path.name/Path.suffix without constructing thousands of Path objects
+        # per list page.
+        candidates = []
+        names = {}
+        extensions = {}
+        for path in output_file_paths:
+            name = path.rstrip("/").rpartition("/")[2]
+            dot = name.rfind(".")
+            extension = name[dot:].lower() if 0 < dot < len(name) - 1 else ""
+            if name in ignored or extension in (".pid", ".log", ".sh"):
+                continue
+            candidates.append(path)
+            names.setdefault(name.lower(), path)
+            extensions[path] = extension
+        if not candidates:
+            return None
+
+        output_file_map = output_file_map or {}
+        preferred_names = [
+            "index.html",
+            "index.htm",
+            "output.html",
+            "content.html",
+            "article.html",
+            "snapshot.mhtml",
+            "snapshot.mht",
+            "output.pdf",
+            "index.pdf",
+            "content.txt",
+            "output.txt",
+            "index.txt",
+            "index.md",
+            "index.json",
+            "article.json",
+        ]
+        for preferred_name in preferred_names:
+            if preferred_name in names:
+                return names[preferred_name]
+
+        from archivebox.plugins.discovery import get_plugin_output_extension_preference
+
+        ext_groups = get_plugin_output_extension_preference(plugin_name or "") or (
+            (".html", ".htm", ".mhtml", ".mht", ".pdf"),
+            (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico"),
+            (".json", ".jsonl", ".txt", ".md", ".csv", ".tsv"),
+            (".mp4", ".webm", ".mp3", ".opus", ".ogg", ".wav"),
+        )
+        for ext_group in ext_groups:
+            group_candidates = [candidate for candidate in candidates if extensions[candidate] in ext_group]
+            if group_candidates:
+                return max(
+                    group_candidates,
+                    key=lambda path: ArchiveResult._coerce_output_file_size(output_file_map.get(path, {}).get("size")),
+                )
+
+        return None
+
+    @staticmethod
+    def _scan_output_file_map(dir_path: Path, *, max_scan: int | None = None) -> dict[str, dict[str, Any]]:
+        """Collect read-only metadata for the existing output preview selector."""
+        file_map: dict[str, dict[str, Any]] = {}
+
+        def scan_error(error):
+            # Queued snapshots have no output directory until capture starts.
+            # An absent preview root is empty; other storage errors must surface.
+            if isinstance(error, FileNotFoundError) and Path(error.filename) == dir_path:
+                return
+            raise error
+
+        scanned = 0
+        pending = [dir_path]
+        while pending:
+            parent = pending.pop()
+            directories = []
+            try:
+                # WHY: os.walk discards DirEntry metadata, causing another
+                # lstat + stat per file on remote/FUSE archives. Reuse it here.
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        # WHY: an unlimited discovery never needs the target
+                        # type of excluded aliases/hidden entries. Keep limited
+                        # scans' historical file-count cutoff unchanged.
+                        if max_scan is None and (entry.name.startswith(".") or entry.is_symlink()):
+                            continue
+                        try:
+                            is_directory = entry.is_dir()
+                        except OSError:
+                            # Match os.walk: inaccessible symlink targets are
+                            # files here, then excluded below without reading.
+                            is_directory = False
+                        if is_directory:
+                            if not entry.name.startswith(".") and not entry.is_symlink():
+                                directories.append(Path(entry.path))
+                            continue
+                        scanned += 1
+                        if max_scan is not None and scanned > max_scan:
+                            return file_map
+                        if entry.is_symlink() or entry.name.startswith("."):
+                            continue
+                        file_map[os.path.relpath(entry.path, dir_path)] = {"size": entry.stat().st_size}
+            except OSError as error:
+                scan_error(error)
+            pending.extend(reversed(directories))
+        return file_map
+
+    def embed_path_db(self, output_file_map: dict[str, dict[str, Any]] | None = None) -> str | None:
+        output_file_map = output_file_map if output_file_map is not None else self.output_file_map()
+
+        output_str = "" if "output_str" in self.get_deferred_fields() else self.output_str
+        return self.resolve_embed_path(self.plugin, output_str, output_file_map)
+
+    @classmethod
+    def resolve_embed_path(
+        cls,
+        plugin: str,
+        output_str: str | None,
+        output_file_map: dict[str, dict[str, Any]],
+    ) -> str | None:
+        """Pick the output file that represents a result, from DB fields only.
+
+        A classmethod so list pages can resolve plain value rows without
+        instantiating a model per result (see archivebox.core.list_results_util).
+        """
+        if output_str:
+            raw_output = str(output_str).strip()
+            if cls._looks_like_output_path(raw_output, plugin):
+                output_path = Path(raw_output)
+                if output_path.is_absolute():
+                    return None
+
+                candidates: list[str] = []
+                if raw_output.startswith(f"{plugin}/"):
+                    candidates.append(raw_output)
+                elif len(output_path.parts) == 1:
+                    candidates.append(f"{plugin}/{raw_output}")
+                    candidates.append(raw_output)
+                else:
+                    candidates.append(raw_output)
+
+                if not output_file_map:
+                    from ipaddress import ip_address
+
+                    try:
+                        ip_address(raw_output)
+                    except ValueError:
+                        pass
+                    else:
+                        return None
+                    # Legacy rows still have a stored display path. Do not probe
+                    # payload storage while rendering a live snapshot page.
+                    return candidates[0] if ".." not in output_path.parts else None
+
+                for relative_path in candidates:
+                    resolved_path = cls._resolve_output_file_path(plugin, relative_path, output_file_map)
+                    if resolved_path:
+                        return resolved_path
+
+        output_file_paths = list(output_file_map.keys())
+        if output_file_paths:
+            fallback_path = cls._fallback_output_file_path(output_file_paths, plugin, output_file_map)
+            if fallback_path:
+                return cls._resolve_output_file_path(plugin, fallback_path, output_file_map)
+
+        return None
+
+    def embed_path(self) -> str | None:
+        """
+        Get the relative path to the embeddable output file for this result.
+
+        This is intentionally DB-backed only so snapshot/admin rendering stays
+        fast and predictable without filesystem probes.
+        """
+        return self.embed_path_db()
+
+    def output_folder_path(self) -> str:
+        """Return the physical folder for this result's files, using saved metadata."""
+        output_path = self.embed_path_db()
+        if output_path and not output_path.startswith(f"{self.plugin}/"):
+            parent = Path(output_path).parent.as_posix()
+            return "" if parent == "." else parent
+        return self.plugin
+
+    @property
+    def output_dir_name(self) -> str:
+        return self.plugin
+
+    @property
+    def output_dir_parent(self) -> str:
+        return str(Path(self.snapshot.output_dir).relative_to(CONSTANTS.DATA_DIR))
+
+    # Properties that delegate to Process model (for backwards compatibility)
+    # These properties will replace the direct fields after migration is complete
+    # They allow existing code to continue using archiveresult.pwd, .cmd, etc.
+
+    # Note: After migration 3 creates Process records and migration 5 removes the old fields,
+    # these properties provide seamless access to Process data through ArchiveResult
+
+    # Uncommented after migration 3 completed - properties now active
+    @property
+    def process_record(self):
+        if not self.process_id:
+            return None
+        try:
+            return self.process
+        except ObjectDoesNotExist:
+            return None
+
+    @property
+    def pwd(self) -> str:
+        """Working directory metadata without probing archive storage."""
+        process = self.process_record
+        return (
+            process.pwd
+            if process and process.pwd
+            else str(self.snapshot.get_storage_path_for_version(self.snapshot.fs_version) / self.plugin)
+        )
+
+    @property
+    def cmd(self) -> list:
+        """Command array (from Process)."""
+        process = self.process_record
+        cmd = process.cmd if process else []
+        # Already-imported legacy descriptions must satisfy the same array
+        # contract without rewriting historical rows during an API read.
+        return [cmd] if isinstance(cmd, str) and cmd else cmd or []
+
+    @property
+    def cmd_version(self) -> str:
+        """Command version (from Process.binary)."""
+        process = self.process_record
+        return process.cmd_version if process else ""
+
+    @property
+    def binary(self):
+        """Binary FK (from Process)."""
+        process = self.process_record
+        return process.binary if process else None
+
+    @property
+    def iface(self):
+        """Network interface FK (from Process)."""
+        process = self.process_record
+        return process.iface if process else None
+
+    @property
+    def machine(self):
+        """Machine FK (from Process)."""
+        process = self.process_record
+        return process.machine if process else None
+
+    @property
+    def timeout(self) -> int:
+        """Timeout in seconds (from Process)."""
+        process = self.process_record
+        return process.timeout if process else 120
+
+    def _url_passes_filters(self, url: str) -> bool:
+        """Check if URL passes URL_ALLOWLIST and URL_DENYLIST config filters.
+
+        Uses the centralized config resolver so frozen crawl/snapshot values
+        and live Machine/Persona execution values apply in their scoped order.
+        """
+        return self.snapshot.crawl.url_passes_filters(url, snapshot=self.snapshot)
+
+    @property
+    def output_dir(self) -> Path:
+        """Get the output directory for this plugin's results."""
+        return Path(self.snapshot.output_dir) / self.plugin

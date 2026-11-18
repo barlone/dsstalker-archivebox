@@ -1,0 +1,9 @@
+# RuLeaks.ArchiveBox
+
+Форк [ArchiveBox](https://github.com/ArchiveBox/ArchiveBox) 0.9.77 (MIT, см. `LICENSE`) — внутренний сервис
+захвата веб-страниц для досье RuLeaks.Следопыт. Работает в том же LXC, что и Следопыт, без Docker, с PostgreSQL;
+Следопыт обращается к нему по REST API на `127.0.0.1:5797` и сам загружает архивы на Google Диск пользователя.
+
+- Архитектура и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Развёртывание: `deploy/` (SQL роли и базы, systemd-юнит, фильтр nftables)
+- Оригинальная документация upstream: [docs/upstream/](docs/upstream/) (в т.ч. `README-upstream.md`)

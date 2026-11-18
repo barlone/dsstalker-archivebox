@@ -1,0 +1,18 @@
+# окружение
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+node_modules/
+tests/out/
+
+# данные и секреты коллекции — никогда в репозиторий
+data/
+ArchiveBox.conf
+*.env
+!deploy/**/*.env.example
+index.sqlite3*
