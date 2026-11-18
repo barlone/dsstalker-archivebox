@@ -5,5 +5,5 @@
 Следопыт обращается к нему по REST API на `127.0.0.1:5797` и сам загружает архивы на Google Диск пользователя.
 
 - Архитектура и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Развёртывание: `deploy/` (SQL роли и базы, systemd-юнит, фильтр nftables)
+- Развёртывание по шагам: [docs/DEPLOY.md](docs/DEPLOY.md); образцы — `deploy/` (SQL, env, systemd, nftables, `archivebox-cli`)
 - Документация upstream (0.9.77): <https://github.com/ArchiveBox/ArchiveBox/wiki> — здесь не хранится

@@ -1,0 +1,250 @@
+# Развёртывание RuLeaks.ArchiveBox на сервере
+
+Пошаговая установка сервиса захвата (WACZ + PDF) в тот же LXC, где работает Следопыт. Почему сделано именно так —
+`docs/ARCHITECTURE.md` (§4.1 — контракт API, §5 — плагины, §6 — развёртывание, §7 — PostgreSQL). Файлы-образцы —
+в `deploy/`.
+
+Все команды — от `root` внутри LXC, если не сказано иначе. Значения в `<угловых скобках>` заменить.
+
+| Что | Где |
+|---|---|
+| Код (этот репозиторий) и `.venv` | `/srv/archivebox/app` (владелец root, только чтение для сервиса) |
+| Python 3.13 (uv) | `/srv/archivebox/python` |
+| Данные коллекции, бинари плагинов (`lib/`) | `/srv/archivebox/data` (владелец `archivebox`) |
+| `HOME` сервиса: кэши Chrome/npm | `/srv/archivebox/home` |
+| Окружение и секреты | `/srv/archivebox/archivebox.env` (600) |
+| API | `127.0.0.1:5797`, только loopback, nginx не проксирует |
+
+## 0. Требования к LXC (на хосте Proxmox)
+
+1. **User namespaces** для песочницы Chrome: в конфиге контейнера `features: nesting=1`. Внутри LXC проверить:
+   `unshare -Ur true && echo ok`. Без этого Chrome не запустится, а `--no-sandbox` не допускается.
+2. **cgroup v2 с делегированием** — иначе `MemoryMax=` юнита не работает и Chrome может уронить весь LXC.
+   Проверка после шага 9: `systemctl show ruleaks-archivebox -p MemoryMax` показывает `4294967296`, а
+   `cat /sys/fs/cgroup/system.slice/ruleaks-archivebox.service/memory.max` — то же число.
+3. **nftables внутри LXC** (шаг 6). Если правила в непривилегированном контейнере не применяются — то же правило
+   ставится на хосте по UID `archivebox` со сдвигом UID контейнера (ARCHITECTURE.md §6). Нужны модули
+   `nft_fib_ipv4`/`nft_fib_ipv6` в ядре хоста (в Proxmox есть).
+4. **`/dev/shm`** не меньше 512 МБ (Chrome держит там общую память): `df -h /dev/shm`.
+5. Память: под сервис заложено 3–4 ГБ (`MemoryHigh=3G`, `MemoryMax=4G` в юните) сверх того, что нужно Следопыту.
+
+## 1. Системные пакеты
+
+Debian 12 / Ubuntu 22.04+:
+
+```bash
+apt update
+apt install -y git curl ca-certificates sudo nftables poppler-utils \
+  fonts-liberation fonts-noto-core fonts-noto-color-emoji \
+  libasound2 libatk-bridge2.0-0 libatk1.0-0 libcairo2 libcups2 libdbus-1-3 libexpat1 libfontconfig1 libgbm1 \
+  libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libpangocairo-1.0-0 libx11-6 libx11-xcb1 libxcb1 \
+  libxcomposite1 libxcursor1 libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 libxrender1 \
+  libxss1 libxtst6 xdg-utils
+```
+
+- `poppler-utils` — `pdftoppm` для плагина `pdf`.
+- `libasound2 … xdg-utils` — системные библиотеки Chrome (puppeteer ставит их сам только от root, поэтому заранее).
+  В Debian 13 / Ubuntu 24.04 пакет называется `libasound2t64`.
+- Шрифты — чтобы кириллица и эмодзи в PDF не превращались в квадраты.
+
+## 2. Пользователи, группы, каталоги
+
+```bash
+useradd --system --home-dir /srv/archivebox/home --shell /usr/sbin/nologin archivebox
+groupadd --system archivebox-read
+usermod -aG archivebox-read <пользователь Следопыта>     # например foottracker
+
+install -d -o root       -g root        -m 711 /srv/archivebox
+install -d -o root       -g root        -m 755 /srv/archivebox/app /srv/archivebox/python
+install -d -o archivebox -g archivebox  -m 711 /srv/archivebox/data
+install -d -o archivebox -g archivebox  -m 700 /srv/archivebox/home
+```
+
+`711` у `/srv/archivebox` и `data/` — Следопыт проходит к `data/archive/`, но не видит список файлов в `data/`
+(там `ArchiveBox.conf`, логи, `lib/`).
+
+## 3. Код и Python
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh   # uv; или: pip install uv
+git clone <url репозитория> /srv/archivebox/app                                      # или rsync с машины разработки
+cd /srv/archivebox/app
+export UV_PYTHON_INSTALL_DIR=/srv/archivebox/python
+uv python install 3.13
+uv sync --frozen --no-dev --python 3.13
+/srv/archivebox/app/.venv/bin/archivebox version | head -3
+```
+
+- Python ставится в `/srv/archivebox/python`, а не в `~/.local`: юнит закрывает `/home` (`ProtectHome=yes`), а
+  `.venv/bin/python` — ссылка на этот Python.
+- `--no-dev`: тестовые и dev-пакеты на сервере не нужны (≈230 МБ против ≈700 МБ).
+- Код и `.venv` принадлежат root: сервис не может их изменить.
+
+## 4. PostgreSQL
+
+На сервере БД, суперпользователем (`deploy/sql/create-db.sql`, заменить `CHANGE_ME` на сгенерированный пароль,
+например `openssl rand -base64 30`):
+
+```bash
+psql -f create-db.sql
+```
+
+В `pg_hba.conf` — только эта роль, только эта база, только с адреса LXC, затем `SELECT pg_reload_conf();`:
+
+```
+hostssl archivebox archivebox <ip LXC>/32 scram-sha-256
+```
+
+Базу Следопыта роли `archivebox` не открывать.
+
+## 5. Окружение
+
+```bash
+install -o archivebox -g archivebox -m 600 /srv/archivebox/app/deploy/archivebox.env.example /srv/archivebox/archivebox.env
+nano /srv/archivebox/archivebox.env
+```
+
+Заменить: `ARCHIVEBOX_DATABASE_HOST`, `ARCHIVEBOX_DATABASE_PASSWORD`, при необходимости `PGSSLMODE` /
+`PGSSLROOTCERT`. Остальное оставить как в образце — там список «всегда выключено» (`PERMISSIONS=private`,
+`PUBLIC_INDEX=False`, пустой `SEARCH_BACKEND_ENGINE`), `OUTPUT_PERMISSIONS=640`, allowlist WACZ/PDF
+(`RULEAKS_API_ALLOWED_PLUGINS`, `PLUGINS`) и каталоги (`ABXPKG_LIB_DIR`, `HOME`, `XDG_*`).
+
+Обёртка для ручных команд (тот же файл окружения, запуск от `archivebox`):
+
+```bash
+install -m 755 /srv/archivebox/app/deploy/bin/archivebox-cli /usr/local/bin/
+```
+
+Дальше все команды ArchiveBox — **только через `archivebox-cli`**: голый `archivebox init` без окружения молча
+создаст SQLite-коллекцию.
+
+## 6. Фильтр исходящего трафика (nftables)
+
+```bash
+install -d /etc/nftables.d
+install -m 644 /srv/archivebox/app/deploy/nftables/archivebox-egress.nft /etc/nftables.d/
+nano /etc/nftables.d/archivebox-egress.nft
+```
+
+Заменить `PG_HOST`, `DNS_HOST` (`127.0.0.53` при systemd-resolved, иначе резолвер из `/etc/resolv.conf`) и
+`LOCAL_DENY_PORTS` — порты **всех** сервисов, слушающих в контейнере (nginx 80/443, Следопыт, 5797 и прочие:
+`ss -ltnup`). В `/etc/nftables.conf` добавить строку `include "/etc/nftables.d/*.nft"`, затем:
+
+```bash
+nft -c -f /etc/nftables.conf && systemctl enable --now nftables && systemctl reload nftables
+nft list table inet archivebox_egress
+sudo -u archivebox curl -m5 -sS http://10.0.0.1/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m5 -sS http://127.0.0.1:<порт Следопыта>/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m5 -sSo /dev/null -w '%{http_code}\n' https://example.com/   # → 200
+```
+
+Юнит сервиса требует `nftables.service` (`Requires=`): без фильтра он не стартует.
+
+## 7. Коллекция и бинари плагинов
+
+```bash
+archivebox-cli init --install
+```
+
+`init` создаёт схему в PostgreSQL (миграции) и папки коллекции; `--install` ставит бинари **только** для плагинов
+из `PLUGINS` в `/srv/archivebox/data/lib`: Chrome (puppeteer), Node 24.22.1 и pnpm-пакеты, расширения Chrome
+ArchiveWeb.page, uBlock Origin Lite, I Still Don't Care About Cookies, `pdftoppm` (из шага 1). Нужен выход в
+интернет (npm, Chrome Web Store, storage.googleapis.com) — фильтр шага 6 его не закрывает.
+
+Если установка Node падает (провайдер требует ровно 24.22.1), поставить эту версию вручную от root и повторить:
+
+```bash
+curl -fsSLO https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz
+tar -xJf node-v24.22.1-linux-x64.tar.xz -C /usr/local --strip-components=1
+node --version && archivebox-cli install
+```
+
+Проверка: `archivebox-cli version` — у `chrome`, `node`, `archivewebpage`, `pdftoppm` статус найденных бинарей.
+
+## 8. Права на чтение снимков для Следопыта
+
+```bash
+cd /srv/archivebox/data
+chgrp archivebox-read archive archive/users
+chmod 2751 archive archive/users
+```
+
+Setgid-бит: новые папки и файлы снимков наследуют группу `archivebox-read`, а `OUTPUT_PERMISSIONS=640` даёт
+группе чтение. **`init` сбрасывает эти права** — шаг повторять после каждого `archivebox-cli init`.
+
+## 9. Служебный пользователь API и токен
+
+Суперпользователь без пароля (войти по паролю нельзя, `auth/get_api_token` для него бесполезен) и бессрочный токен:
+
+```bash
+archivebox-cli manage createsuperuser --noinput --username ruleaks --email ruleaks@localhost
+archivebox-cli manage shell -c "
+from django.contrib.auth import get_user_model
+from archivebox.api.models import APIToken
+print(APIToken.objects.create(created_by=get_user_model().objects.get(username='ruleaks'), expires=None).token)
+"
+```
+
+Напечатанный токен (32 символа) — в `config.ini` Следопыта; больше нигде не хранить. Перевыпуск: удалить старый
+(`APIToken.objects.filter(token='<старый>').delete()` тем же способом) и создать новый.
+
+## 10. Запуск
+
+```bash
+install -m 644 /srv/archivebox/app/deploy/systemd/ruleaks-archivebox.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ruleaks-archivebox
+systemctl status ruleaks-archivebox --no-pager
+journalctl -u ruleaks-archivebox -f        # логи
+```
+
+Пути и лимиты (`MemoryHigh`, `MemoryMax`, `CPUQuota`) в юните — под конкретный LXC.
+
+## 11. Проверка
+
+```bash
+TOKEN=<токен из шага 9>
+H="X-ArchiveBox-API-Key: $TOKEN"
+curl -s http://127.0.0.1:5797/health/                                   # OK
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5797/public/  # 302 (вход), не 200
+
+# запрещённый плагин → 422
+curl -s -o /dev/null -w '%{http_code}\n' -H "$H" -H 'Content-Type: application/json' \
+  -d '{"urls":["https://example.com/"],"plugins":"singlefile"}' http://127.0.0.1:5797/api/v1/cli/add
+
+# настоящий захват WACZ + PDF
+curl -s -H "$H" -H 'Content-Type: application/json' -d '{"urls":["https://example.com/"],
+  "plugins":"chrome,archivewebpage,pdf,title,favicon,headers,redirects,ssl,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "depth":0,"parser":"url_list","only_new":false,"persona":"Default"}' http://127.0.0.1:5797/api/v1/cli/add
+# → result.crawl_id; ждать status == "sealed":
+curl -s -H "$H" "http://127.0.0.1:5797/api/v1/core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true"
+# файлы — в output_dir из ответа: archivewebpage/*.wacz, pdf/output.pdf; читаются пользователем Следопыта:
+sudo -u <пользователь Следопыта> ls -l <output_dir>/pdf/
+# удаление
+curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>   # success: true; повторно — 404
+```
+
+Если `pdf` или `archivewebpage` в `archiveresults` со статусом `failed` — текст ошибки в `output_str`; частые
+причины: нет user namespaces (Chrome не стартует), нет системных библиотек, мало `/dev/shm`.
+
+## Обновление
+
+```bash
+cd /srv/archivebox/app
+git pull
+UV_PYTHON_INSTALL_DIR=/srv/archivebox/python uv sync --frozen --no-dev --python 3.13
+archivebox-cli init            # применяет миграции
+chgrp archivebox-read /srv/archivebox/data/archive /srv/archivebox/data/archive/users
+chmod 2751 /srv/archivebox/data/archive /srv/archivebox/data/archive/users   # шаг 8 снова
+archivebox-cli install         # если сменились версии плагинов
+systemctl restart ruleaks-archivebox
+```
+
+Перед обновлением upstream-версии внутри форка — `docs/ARCHITECTURE.md` §9: пройти список плагинов и
+`RULEAKS_FORBIDDEN_PLUGINS`.
+
+## Что не нужно
+
+- Docker, nginx-прокси для API, `archivebox schedule`, поиск (sonic), публичный индекс, LDAP — не используются.
+- Резервные копии `data/`: снимки живут минуты–часы, долговременно архивы лежат на Google Диске пользователей.
+  В PostgreSQL ценны только служебный пользователь и токен — их проще перевыпустить (шаг 9).

@@ -46,6 +46,7 @@ assertions or skip tests; start a behaviour fix with a failing test where practi
 
 ## Deployment
 
+Step-by-step runbook: `docs/DEPLOY.md` (keep it in sync with `deploy/` and ARCHITECTURE.md §6).
 Same LXC as Следопыт, **no Docker**. Code in `/srv/archivebox/app`, data in `/srv/archivebox/data`, home for
 Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; Следопыт's user only reads `data/archive/`.
 `deploy/` holds examples:
@@ -102,14 +103,14 @@ in Следопыт is not written yet.
 
 `/api/v1/`, header `X-ArchiveBox-API-Key` (or Bearer; never `?api_key=`), one superuser service token:
 `POST cli/add` (`AddCommandSchema` in `api/v1_cli.py`: `urls`, `plugins` as a comma-separated string, `depth=0`,
-`tag="ft:<job id>"`, `persona="Default"`, `only_new=false`, `snapshot_max_size`, `crawl_timeout`; returns `crawl_id`),
-`GET core/snapshots?tag=…` / `GET core/snapshot/{id}` (`SnapshotSchema` in `api/v1_core.py`: `status`,
+`persona="Default"`, no `tag`, `only_new=false`, `snapshot_max_size`, `crawl_timeout`; returns `crawl_id`),
+`GET core/snapshots?crawl_id=…` (the only way to find the snapshot) / `GET core/snapshot/{id}` (`SnapshotSchema` in `api/v1_core.py`: `status`,
 `archiveresults`, `output_dir`, `output_size`), `GET core/archiveresults`, then `DELETE crawls/crawl/{crawl_id}`
-(snapshots, files, crawl dir with logs, rows) and `DELETE core/tag/{id}`. `output_dir` (RuLeaks field) is the
+(snapshots, files, crawl dir with logs, rows). `output_dir` (RuLeaks field) is the
 absolute disk path; `archive_path` is a URL path, not a disk path. `DELETE core/snapshot/{id}` alone leaves the
 Crawl row with the target URL and the crawl dir.
 Changing these schemas breaks Следопыт — keep them backward compatible or change both projects together.
-Tags carry only the job id, never dossier data.
+Следопыт sends no tags and no dossier data — only URLs and the plugin list.
 
 ## Fork policy
 

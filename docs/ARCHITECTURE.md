@@ -43,12 +43,12 @@ ArchiveBox — по сути «обработчик заданий» с REST API
    редактирование досье и наличие у пользователя привязанного Google Диска и выбранной папки (§7).
 2. Следопыт ставит задачу в свою очередь (одна активная на пользователя, ограничение на процесс — как у
    `pages/jobs.ts`) и вызывает `POST /api/v1/cli/add`:
-   `{ "urls": [url], "depth": 0, "plugins": "<allowlist §5>", "only_new": false, "tag": "ft:<job id>",
+   `{ "urls": [url], "depth": 0, "plugins": "<allowlist §5>", "only_new": false,
    "persona": "Default", "snapshot_max_size": …, "crawl_timeout": … }`. `plugins` — **строка через запятую**,
    не массив; пустая строка значит «все включённые» — не отправлять. `only_new=false` обязательно (по умолчанию
-   upstream пропускает URL, уже бывший в любом crawl). В `tag` — только id задачи, без данных досье.
+   upstream пропускает URL, уже бывший в любом crawl). `tag` не передаётся.
    Ответ содержит `crawl_id`; `snapshot_ids` почти всегда пуст — снимки создаёт runner позже.
-3. Следопыт опрашивает `GET /api/v1/core/snapshots?tag=ft:<job id>` (или `?crawl_id=…`) /
+3. Следопыт опрашивает `GET /api/v1/core/snapshots?crawl_id=…` /
    `GET /api/v1/core/snapshot/{id}?with_archiveresults=true`: `status`, `archiveresults[]` (статус каждого
    плагина), `output_dir`, `output_size`. Позже опрос можно заменить вебхуками (`django-signal-webhooks` уже есть).
 4. По завершении Следопыт читает файлы прямо с диска из **`output_dir`** — абсолютный путь папки снимка
@@ -56,7 +56,7 @@ ArchiveBox — по сути «обработчик заданий» с REST API
    `archive_path` — путь URL веб-интерфейса, а не путь на диске. Чтение — общий LXC, группа на чтение, не через HTTP.
    Следопыт считает sha256 каждого файла, загружает выбранные файлы на Диск пользователя (resumable upload), пишет
    в досье запись архива (§8) и удаляет **crawl целиком**: `DELETE /api/v1/crawls/crawl/{crawl_id}` (снимки, папка
-   crawl с логами, строки БД), затем тег `DELETE /api/v1/core/tag/{id}`. `DELETE core/snapshot/{id}` удаляет
+   crawl с логами, строки БД). `DELETE core/snapshot/{id}` удаляет
    только снимок (асинхронно, статус `deleting`) и оставляет строку Crawl с URL цели и папку crawl с логами.
    Страховка на случай сбоя — `DELETE_AFTER=1d` (deploy/archivebox.env.example).
 5. Ошибка любого плагина — не ошибка задачи: архив сохраняется с тем, что получилось, а статус по плагинам
@@ -72,10 +72,10 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 
 | Вызов | Зачем |
 |---|---|
-| `POST cli/add` | поставить URL на захват (`AddCommandSchema`: `urls`, `plugins`, `depth`, `tag`, `persona`, `snapshot_max_size`, `crawl_timeout`, `only_new`); запрещённый плагин в `plugins` → 422 |
+| `POST cli/add` | поставить URL на захват (`AddCommandSchema`: `urls`, `plugins`, `depth`, `persona`, `snapshot_max_size`, `crawl_timeout`, `only_new`); запрещённый плагин в `plugins` → 422 |
 | `GET core/snapshots`, `GET core/snapshot/{id}` | статус, результаты плагинов, `output_dir` (путь на диске), размеры |
 | `GET core/archiveresults` | подробности по плагинам (ошибки, выходные файлы) |
-| `DELETE crawls/crawl/{id}`, `DELETE core/tag/{id}` | удалить crawl (снимки, файлы, логи) и тег задачи после загрузки на Диск |
+| `DELETE crawls/crawl/{id}` | удалить crawl (снимки, файлы, логи) после загрузки на Диск |
 
 Токен — только заголовком: upstream принимает и `?api_key=`, но ключ в URL попадает в логи. API требует токен
 суперпользователя.
@@ -108,7 +108,6 @@ ArchiveBox — по сути «обработчик заданий» с REST API
   "parser": "url_list",
   "only_new": false,
   "persona": "Default",
-  "tag": "ft:<job id>",
   "snapshot_max_size": 0,
   "crawl_timeout": 0
 }
@@ -118,12 +117,12 @@ ArchiveBox — по сути «обработчик заданий» с REST API
   PDF — без `archivewebpage`. Другой плагин или пустая строка → 422 с перечнем разрешённых.
 - `only_new=false` обязательно, иначе повторный архив того же URL не снимется. `snapshot_max_size` (байт) и
   `crawl_timeout` (сек), `0` — без лимита; соблюдение — открытый вопрос §10.
-- `tag` — только id задачи, без данных досье; нужен, чтобы найти снимок, если ответ `cli/add` потерян.
+- `tag` не передавать: снимок ищется только по `crawl_id`, на сервере не остаётся строк тегов.
 - Ответ 200: `{"success": true, "errors": [], "result": {"crawl_id": "<uuid>", "num_snapshots": 0, "snapshot_ids": [],
   "queued_urls": [...]}, ...}`. **`crawl_id` сохранить сразу** — по нему опрос и удаление. `snapshot_ids` обычно
   пуст: снимок создаёт runner позже.
 
-**2. Дождаться** — `GET core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true` (или `?tag=ft:<job id>`),
+**2. Дождаться** — `GET core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true`,
 ответ `{"count": N, "items": [Snapshot], …}` (страница до 200, `limit`/`offset`); при `depth=0` снимок один. Пока `items` пуст — crawl ещё не начат.
 Поля `Snapshot`, которые читает Следопыт:
 
@@ -151,9 +150,9 @@ JSON/текст, идут в `manifest.json`. Следопыт читает фа
 **4. Удалить** — после загрузки на Диск (или по сроку при сбое): `DELETE crawls/crawl/{crawl_id}` → 200
 `{"success": true, "crawl_id", "deleted_count", "deleted_snapshots"}`. Удаление синхронное: снимки, их файлы, папка
 crawl с логами и строки БД. 404 — уже удалён (считать успехом). `DELETE core/snapshot/{id}` **не использовать**:
-он асинхронный и оставляет строку Crawl с URL цели и папку crawl. Тег задачи после удаления crawl остаётся: найти
-его id в `GET core/tags` по `name == "ft:<job id>"` и удалить `DELETE core/tag/{id}` (id — число). Страховка от
-забытых снимков — `DELETE_AFTER=1d` на стороне ArchiveBox.
+он асинхронный и оставляет строку Crawl с URL цели и папку crawl. Если ответ `cli/add` потерян (таймаут, падение
+Следопыта до сохранения `crawl_id`), найти такой crawl нечем — его удалит `DELETE_AFTER=1d` на стороне ArchiveBox;
+задачу Следопыт ставит заново.
 
 Не используются: `core/snapshot/{id}` PATCH, `cli/update|remove|search|schedule`, файловые эндпоинты
 `crawls/crawl/{id}/files/*`, админка и веб-страницы снимков.
@@ -207,10 +206,15 @@ WAF. Профили с куками (`personas`) — отдельное реше
 
 ## 6. Развёртывание в LXC без Docker
 
+Пошаговая установка — `docs/DEPLOY.md`; здесь — почему так.
+
 - **Пользователь и каталоги.** Системный пользователь `archivebox`; код `/srv/archivebox/app` (этот репозиторий),
   данные `/srv/archivebox/data` (`archivebox init` выполняется в нём, там же `ArchiveBox.conf`, `lib/` с бинарями
   abxpkg, `personas/`), домашний каталог для кэшей Chrome/npm `/srv/archivebox/home`. Следопыт входит в группу с
   правом чтения `data/archive/` — файлы снимков он читает напрямую. Права на запись — только у `archivebox`.
+  Группа `archivebox-read` с setgid на `data/archive` и `data/archive/users`; `OUTPUT_PERMISSIONS=640` обязателен:
+  ArchiveBox сам ставит umask из него (`config/django.py`) поверх `UMask=` юнита, а upstream 644 открыл бы файлы
+  снимков всем пользователям LXC. `archivebox init` сбрасывает права этих двух папок — после него setgid вернуть.
 - **Окружение.** Всё — в `/srv/archivebox/archivebox.env` (600) по образцу `deploy/archivebox.env.example`: БД,
   каталоги, список «всегда выключено» (§5). Ручные команды — только через `deploy/bin/archivebox-cli` (тот же файл
   окружения): без `ARCHIVEBOX_DATABASE_ENGINE=postgres` `archivebox init` молча создаст SQLite-коллекцию.
