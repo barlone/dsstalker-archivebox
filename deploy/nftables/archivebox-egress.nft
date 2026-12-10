@@ -5,14 +5,14 @@
 #   install -m 644 deploy/nftables/archivebox-egress.nft /etc/nftables.d/
 #   include "/etc/nftables.d/*.nft" в /etc/nftables.conf; systemctl reload nftables
 # Проверка: sudo -u archivebox curl -m5 http://10.0.0.1/            → должно оборваться
-#           sudo -u archivebox curl -m5 http://<свой IP LXC>:<порт Следопыта>/ → должно оборваться
+#           sudo -u archivebox curl -m5 http://<свой IP LXC>:<порт dsStalker>/ → должно оборваться
 
 define AB_USER = "archivebox"
 # сервер PostgreSQL в LAN
 define PG_HOST = 10.0.0.10
 # резолвер DNS (127.0.0.53 при systemd-resolved, иначе адрес в LAN)
 define DNS_HOST = 127.0.0.53
-# локальные сервисы, недоступные для archivebox: nginx, Следопыт, API самого ArchiveBox — на любом
+# локальные сервисы, недоступные для archivebox: nginx, dsStalker, API самого ArchiveBox — на любом
 # собственном адресе контейнера (loopback и внешние IP), TCP и UDP (QUIC)
 define LOCAL_DENY_PORTS = { 80, 443, 3001, 5797 }
 
@@ -27,7 +27,7 @@ table inet archivebox_egress {
     }
 
     chain archivebox_out {
-        # ответы на входящие соединения (Следопыт → API на 127.0.0.1)
+        # ответы на входящие соединения (dsStalker → API на 127.0.0.1)
         ct state established,related accept
 
         ip daddr $PG_HOST tcp dport 5432 accept

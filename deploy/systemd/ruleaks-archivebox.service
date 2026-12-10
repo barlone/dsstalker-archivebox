@@ -1,4 +1,4 @@
-# RuLeaks.ArchiveBox — сервис захвата страниц для Следопыта (docs/ARCHITECTURE.md §6).
+# RuLeaks.ArchiveBox — сервис захвата страниц для dsStalker (docs/ARCHITECTURE.md §6).
 # Пример: проверить пути, лимиты и окружение под конкретный LXC.
 #   install -d -o archivebox -g archivebox -m 750 /srv/archivebox/data /srv/archivebox/home
 #   install -m 644 deploy/systemd/ruleaks-archivebox.service /etc/systemd/system/
@@ -31,7 +31,7 @@ UMask=0027
 KillMode=mixed
 TimeoutStopSec=90
 
-# Ресурсы: Chrome не должен уронить весь LXC вместе со Следопытом
+# Ресурсы: Chrome не должен уронить весь LXC вместе с dsStalker
 MemoryHigh=3G
 MemoryMax=4G
 CPUQuota=200%

@@ -1,6 +1,6 @@
 # Развёртывание RuLeaks.ArchiveBox на сервере
 
-Пошаговая установка сервиса захвата (WACZ + PDF) в тот же LXC, где работает Следопыт. Почему сделано именно так —
+Пошаговая установка сервиса захвата (WACZ + PDF) в тот же LXC, где работает dsStalker. Почему сделано именно так —
 `docs/ARCHITECTURE.md` (§4.1 — контракт API, §5 — плагины, §6 — развёртывание, §7 — PostgreSQL). Файлы-образцы —
 в `deploy/`.
 
@@ -31,7 +31,7 @@
    ставится на хосте по UID `archivebox` со сдвигом UID контейнера (ARCHITECTURE.md §6). Нужны модули
    `nft_fib_ipv4`/`nft_fib_ipv6` в ядре хоста (в Proxmox есть).
 4. **`/dev/shm`** не меньше 512 МБ (Chrome держит там общую память): `df -h /dev/shm`.
-5. Память: под сервис заложено 3–4 ГБ (`MemoryHigh=3G`, `MemoryMax=4G` в юните) сверх того, что нужно Следопыту.
+5. Память: под сервис заложено 3–4 ГБ (`MemoryHigh=3G`, `MemoryMax=4G` в юните) сверх того, что нужно dsStalker.
 
 ## 1. Системные пакеты
 
@@ -49,7 +49,9 @@ apt install -y git curl ca-certificates sudo nftables poppler-utils \
 
 - `poppler-utils` — `pdftoppm` для плагина `pdf`.
 - `libasound2 … xdg-utils` — системные библиотеки Chrome (puppeteer ставит их сам только от root, поэтому заранее).
-  В Debian 13 / Ubuntu 24.04 пакет называется `libasound2t64`.
+  В Debian 13 / Ubuntu 24.04 (переход на 64-битный time_t) часть пакетов переименована с суффиксом `t64`:
+  `libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 libglib2.0-0t64 libgtk-3-0t64` вместо
+  одноимённых без суффикса.
 - Шрифты — чтобы кириллица и эмодзи в PDF не превращались в квадраты.
 
 ## 2. Пользователи, группы, каталоги
@@ -57,7 +59,7 @@ apt install -y git curl ca-certificates sudo nftables poppler-utils \
 ```bash
 useradd --system --home-dir /srv/archivebox/home --shell /usr/sbin/nologin archivebox
 groupadd --system archivebox-read
-usermod -aG archivebox-read <пользователь Следопыта>     # например foottracker
+usermod -aG archivebox-read <пользователь dsStalker>     # например foottracker
 
 install -d -o root       -g root        -m 711 /srv/archivebox
 install -d -o root       -g root        -m 755 /srv/archivebox/app /srv/archivebox/python
@@ -65,7 +67,7 @@ install -d -o archivebox -g archivebox  -m 711 /srv/archivebox/data
 install -d -o archivebox -g archivebox  -m 700 /srv/archivebox/home
 ```
 
-`711` у `/srv/archivebox` и `data/` — Следопыт проходит к `data/archive/`, но не видит список файлов в `data/`
+`711` у `/srv/archivebox` и `data/` — dsStalker проходит к `data/archive/`, но не видит список файлов в `data/`
 (там `ArchiveBox.conf`, логи, `lib/`).
 
 ## 3. Код и Python
@@ -100,7 +102,7 @@ psql -f create-db.sql
 hostssl archivebox archivebox <ip LXC>/32 scram-sha-256
 ```
 
-Базу Следопыта роли `archivebox` не открывать.
+Базу dsStalker роли `archivebox` не открывать.
 
 ## 5. Окружение
 
@@ -132,14 +134,14 @@ nano /etc/nftables.d/archivebox-egress.nft
 ```
 
 Заменить `PG_HOST`, `DNS_HOST` (`127.0.0.53` при systemd-resolved, иначе резолвер из `/etc/resolv.conf`) и
-`LOCAL_DENY_PORTS` — порты **всех** сервисов, слушающих в контейнере (nginx 80/443, Следопыт, 5797 и прочие:
+`LOCAL_DENY_PORTS` — порты **всех** сервисов, слушающих в контейнере (nginx 80/443, dsStalker, 5797 и прочие:
 `ss -ltnup`). В `/etc/nftables.conf` добавить строку `include "/etc/nftables.d/*.nft"`, затем:
 
 ```bash
 nft -c -f /etc/nftables.conf && systemctl enable --now nftables && systemctl reload nftables
 nft list table inet archivebox_egress
 sudo -u archivebox curl -m5 -sS http://10.0.0.1/ ; echo "→ должно оборваться"
-sudo -u archivebox curl -m5 -sS http://127.0.0.1:<порт Следопыта>/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m5 -sS http://127.0.0.1:<порт dsStalker>/ ; echo "→ должно оборваться"
 sudo -u archivebox curl -m5 -sSo /dev/null -w '%{http_code}\n' https://example.com/   # → 200
 ```
 
@@ -166,7 +168,7 @@ node --version && archivebox-cli install
 
 Проверка: `archivebox-cli version` — у `chrome`, `node`, `archivewebpage`, `pdftoppm` статус найденных бинарей.
 
-## 8. Права на чтение снимков для Следопыта
+## 8. Права на чтение снимков для dsStalker
 
 ```bash
 cd /srv/archivebox/data
@@ -190,7 +192,7 @@ print(APIToken.objects.create(created_by=get_user_model().objects.get(username='
 "
 ```
 
-Напечатанный токен (32 символа) — в `config.ini` Следопыта; больше нигде не хранить. Перевыпуск: удалить старый
+Напечатанный токен (32 символа) — в `config.ini` dsStalker; больше нигде не хранить. Перевыпуск: удалить старый
 (`APIToken.objects.filter(token='<старый>').delete()` тем же способом) и создать новый.
 
 ## 10. Запуск
@@ -223,8 +225,8 @@ curl -s -H "$H" -H 'Content-Type: application/json' -d '{"urls":["https://exampl
   "depth":0,"parser":"url_list","only_new":false,"persona":"Default"}' http://127.0.0.1:5797/api/v1/cli/add
 # → result.crawl_id; ждать status == "sealed":
 curl -s -H "$H" "http://127.0.0.1:5797/api/v1/core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true"
-# файлы — в output_dir из ответа: archivewebpage/*.wacz, pdf/output.pdf; читаются пользователем Следопыта:
-sudo -u <пользователь Следопыта> ls -l <output_dir>/pdf/
+# файлы — в output_dir из ответа: archivewebpage/*.wacz, pdf/output.pdf; читаются пользователем dsStalker:
+sudo -u <пользователь dsStalker> ls -l <output_dir>/pdf/
 # удаление
 curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>   # success: true; повторно — 404
 ```

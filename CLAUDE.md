@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 **RuLeaks.ArchiveBox** — a minimal fork of [ArchiveBox](https://github.com/ArchiveBox/ArchiveBox) 0.9.77 (MIT) used
-as an internal **page-capture service** for RuLeaks.Следопыт (`D:\JSProjs\RuLeaksFoottracker`): archives of the
-pages in a dossier's «Соцсети» / «Ссылки» sections. Следопыт sends a URL over the REST API, ArchiveBox captures it
-with a fixed set of plugins, Следопыт reads the files from disk, uploads them to the user's Google Drive and deletes
+as an internal **page-capture service** for RuLeaks.dsStalker (`D:\JSProjs\RuLeaksFoottracker`): archives of the
+pages in a dossier's «Соцсети» / «Ссылки» sections. dsStalker sends a URL over the REST API, ArchiveBox captures it
+with a fixed set of plugins, dsStalker reads the files from disk, uploads them to the user's Google Drive and deletes
 the snapshot. ArchiveBox's own users, UI, public index, search and schedules are not used.
 
 Design and every decision behind it: `docs/ARCHITECTURE.md` (Russian) — keep it in sync when a decision changes.
@@ -47,8 +47,8 @@ assertions or skip tests; start a behaviour fix with a failing test where practi
 ## Deployment
 
 Step-by-step runbook: `docs/DEPLOY.md` (keep it in sync with `deploy/` and ARCHITECTURE.md §6).
-Same LXC as Следопыт, **no Docker**. Code in `/srv/archivebox/app`, data in `/srv/archivebox/data`, home for
-Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; Следопыт's user only reads `data/archive/`.
+Same LXC as dsStalker, **no Docker**. Code in `/srv/archivebox/app`, data in `/srv/archivebox/data`, home for
+Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; dsStalker's user only reads `data/archive/`.
 `deploy/` holds examples:
 - `deploy/archivebox.env.example` — the whole service environment (DB, `ABXPKG_LIB_DIR`, `HOME`/`XDG_*`, the
   always-off list). Upstream defaults are unsafe here: `PERMISSIONS=public`, `PUBLIC_INDEX=True`,
@@ -56,14 +56,14 @@ Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; Следоп
 - `deploy/bin/archivebox-cli` — run manual commands (`init --install`, `update --migrate-only`, `config`) with the
   same env file; plain `archivebox init` without `ARCHIVEBOX_DATABASE_ENGINE` silently creates a SQLite collection.
 - `deploy/sql/create-db.sql` — own role + database on the existing PostgreSQL server (no CREATEDB, no access to
-  Следопыт's DB). Create the DB beforehand; `misc/db.py` `ensure_database_ready()` then only checks the connection.
+  dsStalker's DB). Create the DB beforehand; `misc/db.py` `ensure_database_ready()` then only checks the connection.
 - `deploy/systemd/ruleaks-archivebox.service` — `archivebox server`, memory/CPU/task limits (Chrome must not OOM the
   whole LXC), `ProtectSystem=strict`, `KillMode=mixed`; `Requires=nftables.service`. No `ExecReload`: ArchiveBox
   treats SIGHUP as shutdown. Never add `RestrictNamespaces=` / `MemoryDenyWriteExecute=` (Chrome sandbox, V8 JIT).
 - `deploy/nftables/archivebox-egress.nft` — egress filter by socket owner (own chain via `meta skuid … jump`, so
   socketless kernel packets — NDP/MLD — are untouched): user `archivebox` reaches only the public internet, the PG
   host:5432 and DNS; loopback is open (Chrome's CDP uses a random 127.0.0.1 port) except the ports of other local
-  services (Следопыт, nginx, ArchiveBox's own API 5797) on any local address. Upstream has no SSRF protection; this
+  services (dsStalker, nginx, ArchiveBox's own API 5797) on any local address. Upstream has no SSRF protection; this
   filter is it.
 
 Keep the API on 127.0.0.1 and never proxy it through nginx: some upstream endpoints are `auth=None`
@@ -88,7 +88,7 @@ Secrets go to `/srv/archivebox/archivebox.env` (mode 600) or `ArchiveBox.conf` �
   `PUBLIC_INDEX=False`, `PUBLIC_ADD_VIEW=False`, `SEARCH_BACKEND_ENGINE=` (empty — otherwise `search_backend_sonic`
   is added to every plugin list), the `*_ENABLED=False` flags of the forbidden plugins, `DELETE_AFTER=1d` as a
   safety net. Never set `REVERSE_PROXY_WHITELIST` (local processes could log in via the `Remote-User` header).
-- **Plugins per request**: Следопыт always sends an explicit `plugins` list in `POST /api/v1/cli/add`
+- **Plugins per request**: dsStalker always sends an explicit `plugins` list in `POST /api/v1/cli/add`
   (ARCHITECTURE.md §5), never "everything enabled". **Only two archive formats: WACZ (`archivewebpage`) and PDF
   (`pdf`)**, plus `chrome`, metadata (`title,favicon,headers,redirects,ssl`) and page cleanup
   (`modalcloser,istilldontcareaboutcookies,ublock,infiniscroll`). Enforced by `RULEAKS_API_ALLOWED_PLUGINS`
@@ -96,10 +96,10 @@ Secrets go to `/srv/archivebox/archivebox.env` (mode 600) or `ArchiveBox.conf` �
   `PLUGINS` limits `install` to these binaries. API-level only — the runner and upstream tests still run any
   non-forbidden plugin.
 
-## API used by Следопыт
+## API used by dsStalker
 
 Full client contract (requests, responses, statuses, file paths, deletion): `docs/ARCHITECTURE.md` §4.1. The client
-in Следопыт is not written yet.
+in dsStalker is not written yet.
 
 `/api/v1/`, header `X-ArchiveBox-API-Key` (or Bearer; never `?api_key=`), one superuser service token:
 `POST cli/add` (`AddCommandSchema` in `api/v1_cli.py`: `urls`, `plugins` as a comma-separated string, `depth=0`,
@@ -109,8 +109,8 @@ in Следопыт is not written yet.
 (snapshots, files, crawl dir with logs, rows). `output_dir` (RuLeaks field) is the
 absolute disk path; `archive_path` is a URL path, not a disk path. `DELETE core/snapshot/{id}` alone leaves the
 Crawl row with the target URL and the crawl dir.
-Changing these schemas breaks Следопыт — keep them backward compatible or change both projects together.
-Следопыт sends no tags and no dossier data — only URLs and the plugin list.
+Changing these schemas breaks dsStalker — keep them backward compatible or change both projects together.
+dsStalker sends no tags and no dossier data — only URLs and the plugin list.
 
 ## Fork policy
 

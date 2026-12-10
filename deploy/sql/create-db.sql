@@ -11,4 +11,4 @@ GRANT CONNECT, TEMPORARY ON DATABASE archivebox TO archivebox;
 
 -- В pg_hba.conf: разрешить роли archivebox только базу archivebox и только с адреса LXC приложения, например
 --   hostssl archivebox archivebox <ip LXC>/32 scram-sha-256
--- Базу Следопыта этой роли не открывать.
+-- Базу dsStalker этой роли не открывать.

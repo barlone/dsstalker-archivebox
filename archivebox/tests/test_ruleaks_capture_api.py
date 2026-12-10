@@ -101,7 +101,7 @@ def test_api_cli_add_rejects_forbidden_plugins(client, tmp_path, api_headers):
 
 
 def test_snapshot_api_reports_absolute_output_dir(client, api_admin_user, api_headers):
-    """RuLeaks: Следопыт reads capture files from disk; archive_path is a URL path, output_dir is the real one."""
+    """RuLeaks: dsStalker reads capture files from disk; archive_path is a URL path, output_dir is the real one."""
     from pathlib import Path
 
     from archivebox.config.constants import CONSTANTS
@@ -125,7 +125,7 @@ def test_snapshot_api_reports_absolute_output_dir(client, api_admin_user, api_he
 
 
 def test_crawl_delete_removes_snapshot_files_crawl_dir_and_rows(client, api_admin_user, api_headers):
-    """RuLeaks: Следопыт deletes the whole crawl, so no target URL, files or logs stay on the server."""
+    """RuLeaks: dsStalker deletes the whole crawl, so no target URL, files or logs stay on the server."""
     from pathlib import Path
 
     from archivebox.core.models import ArchiveResult, Snapshot
