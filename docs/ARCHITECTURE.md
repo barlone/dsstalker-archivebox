@@ -213,9 +213,11 @@ WAF. Профили с куками (`personas`) — отдельное реше
   данные `/srv/archivebox/data` (`archivebox init` выполняется в нём, там же `ArchiveBox.conf`, `lib/` с бинарями
   abxpkg, `personas/`), домашний каталог для кэшей Chrome/npm `/srv/archivebox/home`. dsStalker входит в группу с
   правом чтения `data/archive/` — файлы снимков он читает напрямую. Права на запись — только у `archivebox`.
-  Группа `archivebox-read` с setgid на `data/archive` и `data/archive/users`; `OUTPUT_PERMISSIONS=640` обязателен:
-  ArchiveBox сам ставит umask из него (`config/django.py`) поверх `UMask=` юнита, а upstream 644 открыл бы файлы
-  снимков всем пользователям LXC. `archivebox init` сбрасывает права этих двух папок — после него setgid вернуть.
+  Группа `archivebox-read` с setgid на `data/archive/users/ruleaks` (каталог служебного пользователя API, в нём
+  все снимки и crawl-логи); `OUTPUT_PERMISSIONS=640` обязателен: ArchiveBox сам ставит umask из него
+  (`config/django.py`) поверх `UMask=` юнита, а upstream 644 открыл бы файлы снимков всем пользователям LXC.
+  Выше по пути у прочих только `x`. Ставить группу на `archive/users` бесполезно: каждая команда ArchiveBox
+  возвращает ему группу `archivebox` (`create_and_chown_dir`), а `init` снимает setgid с `archive` и `archive/users`.
 - **Окружение.** Всё — в `/srv/archivebox/archivebox.env` (600) по образцу `deploy/archivebox.env.example`: БД,
   каталоги, список «всегда выключено» (§5). Ручные команды — только через `deploy/bin/archivebox-cli` (тот же файл
   окружения): без `ARCHIVEBOX_DATABASE_ENGINE=postgres` `archivebox init` молча создаст SQLite-коллекцию.

@@ -171,18 +171,48 @@ tar -xJf node-v24.22.1-linux-x64.tar.xz -C /usr/local --strip-components=1
 node --version && archivebox-cli install
 ```
 
-Проверка: `archivebox-cli version` — у `chrome`, `node`, `archivewebpage`, `pdftoppm` статус найденных бинарей.
+**Chrome падает с `sudo: a password is required`.** Плагин `chrome` upstream ставит браузер командой
+`browsers install chrome@<версия> --install-deps` (`abx_plugins/plugins/chrome/config.json`); `--install-deps` ставит
+системные библиотеки через apt и требует root, а abxpkg после отказа пробует `sudo -n` — у `archivebox` sudo нет и
+не должно быть. Библиотеки уже стоят (шаг 1), поэтому браузер скачивается вручную без `--install-deps` в тот же
+кэш, после чего `install` его находит. Версия — из сообщения об ошибке или из `journalctl -t sudo` (`COMMAND=…`):
+
+```bash
+sudo -u archivebox bash -c 'umask 0027; cd /srv/archivebox/data/lib/puppeteer && HOME=/srv/archivebox/home PATH=/srv/archivebox/data/lib/node/bin:$PATH /srv/archivebox/data/lib/pnpm/packages/puppeteer/node_modules/.bin/browsers install chrome@156.0.8078.47 --path=/srv/archivebox/data/lib/puppeteer/cache'
+ldd /srv/archivebox/data/lib/puppeteer/cache/chrome/linux-*/chrome-linux64/chrome | grep 'not found'   # → пусто
+archivebox-cli install
+```
+
+То же — после каждого обновления upstream, меняющего версию Chrome. Установку от root не запускать: бинари
+окажутся у root, и сервис не сможет их читать и обновлять.
+
+Проверка: `archivebox-cli version` — у `chromium`, `node`, `archivewebpage`, `ublock`, `istilldontcareaboutcookies`,
+`pdftoppm` найден путь, остальные плагины `disabled`. `PACKAGE_DIR … invalid` — косметика: upstream проверяет бит
+исполнения у `archivebox/__main__.py`, а сервис запускается через `.venv/bin/archivebox`.
 
 ## 8. Права на чтение снимков для dsStalker
 
+Снимки лежат в `data/archive/users/<пользователь API>/` — у нас `ruleaks` (шаг 9). Этот каталог заранее, до
+первого захвата, создаётся с группой `archivebox-read` и setgid:
+
 ```bash
-cd /srv/archivebox/data
-chgrp archivebox-read archive archive/users
-chmod 2751 archive archive/users
+install -d -o archivebox -g archivebox-read -m 2751 /srv/archivebox/data/archive/users/ruleaks
 ```
 
 Setgid-бит: новые папки и файлы снимков наследуют группу `archivebox-read`, а `OUTPUT_PERMISSIONS=640` даёт
-группе чтение. **`init` сбрасывает эти права** — шаг повторять после каждого `archivebox-cli init`.
+группе чтение. Выше по пути (`data`, `archive`, `archive/users`) у прочих есть `x` — dsStalker проходит, но не
+видит списков. Группу ставить именно на `users/ruleaks`, а не выше: каждая команда ArchiveBox, включая старт
+сервиса, возвращает `archive/users` группу `archivebox` (`create_and_chown_dir` в `misc/checks.py`), а `init`
+снимает setgid с `archive` и `archive/users` (`chmod` по `OUTPUT_PERMISSIONS`); `users/ruleaks` они не трогают.
+
+Если захваты уже были (каталог создан без группы) — исправить существующее:
+
+```bash
+cd /srv/archivebox/data/archive/users/ruleaks
+chgrp -R archivebox-read . && find . -type d -exec chmod g+s {} +
+```
+
+Проверка — после захвата на шаге 11: `sudo -u foottracker head -c 4 <output_dir>/pdf/output.pdf` → `%PDF`.
 
 ## 9. Служебный пользователь API и токен
 
@@ -245,9 +275,7 @@ curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>  
 cd /srv/archivebox/app
 git pull
 UV_PYTHON_INSTALL_DIR=/srv/archivebox/python uv sync --frozen --no-dev --python 3.13
-archivebox-cli init            # применяет миграции
-chgrp archivebox-read /srv/archivebox/data/archive /srv/archivebox/data/archive/users
-chmod 2751 /srv/archivebox/data/archive /srv/archivebox/data/archive/users   # шаг 8 снова
+archivebox-cli init            # применяет миграции; права users/ruleaks (шаг 8) не трогает
 archivebox-cli install         # если сменились версии плагинов
 systemctl restart ruleaks-archivebox
 ```
