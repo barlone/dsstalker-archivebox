@@ -5,8 +5,8 @@
 #   systemctl daemon-reload && systemctl enable --now ruleaks-archivebox
 
 [Unit]
-Description=RuLeaks.ArchiveBox (page capture service for Foottracker)
-After=network-online.target nftables.service
+Description=RuLeaks.ArchiveBox (page capture service for dsStalker)
+After=network-online.target nftables.service postgresql.service
 Wants=network-online.target
 # без фильтра исходящего трафика сервис не запускать
 Requires=nftables.service

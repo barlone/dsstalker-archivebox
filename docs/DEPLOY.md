@@ -89,20 +89,25 @@ uv sync --frozen --no-dev --python 3.13
 
 ## 4. PostgreSQL
 
-На сервере БД, суперпользователем (`deploy/sql/create-db.sql`, заменить `CHANGE_ME` на сгенерированный пароль,
-например `openssl rand -base64 30`):
+PostgreSQL — в этом же LXC. Суперпользователем (`sudo -u postgres psql`) выполнить `deploy/sql/create-db.sql`,
+подставив пароль из `openssl rand -hex 24` (hex — без `/+=`, удобных для env-файла).
+
+В `pg_hba.conf` (`SHOW hba_file;`) — выше общих строк `host all all …` (срабатывает первая подходящая), затем
+`SELECT pg_reload_conf();`:
+
+```
+host archivebox archivebox 127.0.0.1/32 scram-sha-256
+```
+
+SSL не нужен: соединение не выходит за loopback. Базу dsStalker роли `archivebox` не открывать: у неё должен быть
+отозван `CONNECT` от `PUBLIC` (последние строки `create-db.sql`). Проверка — из LXC:
 
 ```bash
-psql -f create-db.sql
+read -rs PGPASSWORD && export PGPASSWORD
+/srv/archivebox/app/.venv/bin/python -c "import psycopg; psycopg.connect(host='127.0.0.1', dbname='archivebox', user='archivebox', sslmode='disable'); print('ok')"
+/srv/archivebox/app/.venv/bin/python -c "import psycopg; psycopg.connect(host='127.0.0.1', dbname='<база dsStalker>', user='archivebox', sslmode='disable')"   # → permission denied
+unset PGPASSWORD
 ```
-
-В `pg_hba.conf` — только эта роль, только эта база, только с адреса LXC, затем `SELECT pg_reload_conf();`:
-
-```
-hostssl archivebox archivebox <ip LXC>/32 scram-sha-256
-```
-
-Базу dsStalker роли `archivebox` не открывать.
 
 ## 5. Окружение
 
@@ -111,8 +116,8 @@ install -o archivebox -g archivebox -m 600 /srv/archivebox/app/deploy/archivebox
 nano /srv/archivebox/archivebox.env
 ```
 
-Заменить: `ARCHIVEBOX_DATABASE_HOST`, `ARCHIVEBOX_DATABASE_PASSWORD`, при необходимости `PGSSLMODE` /
-`PGSSLROOTCERT`. Остальное оставить как в образце — там список «всегда выключено» (`PERMISSIONS=private`,
+Заменить: `ARCHIVEBOX_DATABASE_PASSWORD` (хост `127.0.0.1` и `PGSSLMODE=disable` уже стоят — PostgreSQL в этом
+же LXC). Остальное оставить как в образце — там список «всегда выключено» (`PERMISSIONS=private`,
 `PUBLIC_INDEX=False`, пустой `SEARCH_BACKEND_ENGINE`), `OUTPUT_PERMISSIONS=640`, allowlist WACZ/PDF
 (`RULEAKS_API_ALLOWED_PLUGINS`, `PLUGINS`) и каталоги (`ABXPKG_LIB_DIR`, `HOME`, `XDG_*`).
 

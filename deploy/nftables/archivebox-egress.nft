@@ -8,8 +8,8 @@
 #           sudo -u archivebox curl -m5 http://<свой IP LXC>:<порт dsStalker>/ → должно оборваться
 
 define AB_USER = "archivebox"
-# сервер PostgreSQL в LAN
-define PG_HOST = 10.0.0.10
+# сервер PostgreSQL (в этом же LXC; 5432 не вносить в LOCAL_DENY_PORTS)
+define PG_HOST = 127.0.0.1
 # резолвер DNS (127.0.0.53 при systemd-resolved, иначе адрес в LAN)
 define DNS_HOST = 127.0.0.53
 # локальные сервисы, недоступные для archivebox: nginx, dsStalker, API самого ArchiveBox — на любом

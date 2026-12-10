@@ -55,8 +55,8 @@ Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; dsStalker's 
   `SEARCH_BACKEND_ENGINE=sonic`, binaries in `~/.config/abx/lib` (hidden by `ProtectHome`).
 - `deploy/bin/archivebox-cli` — run manual commands (`init --install`, `update --migrate-only`, `config`) with the
   same env file; plain `archivebox init` without `ARCHIVEBOX_DATABASE_ENGINE` silently creates a SQLite collection.
-- `deploy/sql/create-db.sql` — own role + database on the existing PostgreSQL server (no CREATEDB, no access to
-  dsStalker's DB). Create the DB beforehand; `misc/db.py` `ensure_database_ready()` then only checks the connection.
+- `deploy/sql/create-db.sql` — own role + database on the existing PostgreSQL server in the same LXC (127.0.0.1, no
+  SSL; no CREATEDB; dsStalker's DB has `CONNECT` revoked from `PUBLIC`). Create the DB beforehand; `misc/db.py` `ensure_database_ready()` then only checks the connection.
 - `deploy/systemd/ruleaks-archivebox.service` — `archivebox server`, memory/CPU/task limits (Chrome must not OOM the
   whole LXC), `ProtectSystem=strict`, `KillMode=mixed`; `Requires=nftables.service`. No `ExecReload`: ArchiveBox
   treats SIGHUP as shutdown. Never add `RestrictNamespaces=` / `MemoryDenyWriteExecute=` (Chrome sandbox, V8 JIT).

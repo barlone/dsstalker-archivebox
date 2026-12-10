@@ -21,18 +21,19 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 ```
                         LXC-контейнер (без Docker)
  ┌───────────────────────────────────────────────────────────────────────────┐
- │  nginx ──► dsStalker (Node, user foottracker, 127.0.0.1:<port>)            │
+ │  nginx ──► dsStalker (Node, user foottracker, 127.0.0.1:<port>)           │
  │                │  REST, X-ArchiveBox-API-Key                              │
  │                ▼                                                          │
  │  ArchiveBox (Python 3.13, user archivebox, 127.0.0.1:5797)                │
  │     uvicorn (API) + runner ──► хуки плагинов ──► Chrome (WACZ, PDF)       │
  │                │                         │                                │
  │                │ данные снимков: /srv/archivebox/data/archive/…           │
- │                │   (группа archivebox-read: dsStalker читает файлы)        │
- └────────────────┼─────────────────────────┼────────────────────────────────┘
-                  │ TCP 5432                │ только публичный интернет
-                  ▼                         ▼   (nftables, §6)
-     PostgreSQL (LXC в LAN, уже есть)    сайты-цели
+ │                │   (группа archivebox-read: dsStalker читает файлы)       │
+ │                └──► PostgreSQL (127.0.0.1:5432, своя база и роль, §7)     │
+ └──────────────────────────────────────────┼────────────────────────────────┘
+                                            │ только публичный интернет
+                                            ▼   (nftables, §6)
+                                         сайты-цели
                                           
  dsStalker ──► Google Drive API (OAuth пользователя, scope drive.file) ──► папка пользователя
 ```
@@ -256,7 +257,7 @@ Chrome открывает адреса из досье и идут по реди
 (NDP, IGMP, MLD ядра) фильтр не трогает — иначе запрет `ff00::/8`/`fe80::/10` сломал бы IPv6 всего контейнера.
 
 - ответы на входящие соединения (`ct state established,related`) пропускаются — dsStalker ходит в API на 127.0.0.1;
-- разрешён PostgreSQL: ровно `<pg host>:5432`;
+- разрешён PostgreSQL: ровно `127.0.0.1:5432` (сервер в этом же LXC; `5432` не входит в `LOCAL_DENY_PORTS`);
 - разрешён DNS только к настроенному резолверу (если это `127.0.0.53` systemd-resolved или резолвер в LAN);
 - **loopback разрешён**, потому что Chrome управляется через CDP на случайном порту `127.0.0.1`, — кроме портов
   чужих локальных сервисов (TCP и UDP): dsStalker, nginx, сам API ArchiveBox (5797), всё прочее, что слушает в
@@ -281,15 +282,17 @@ loopback для него не нужно.
 
 ## 7. PostgreSQL
 
-Сервер PostgreSQL уже есть (тот же LXC в LAN, что и у dsStalker). Для ArchiveBox — **отдельная база и отдельная
-роль** (`deploy/sql/create-db.sql`): роль владеет только своей базой, без `CREATEDB`/`SUPERUSER`, к базе
-dsStalker доступа нет. База создаётся заранее — тогда `ensure_database_ready()` из `misc/db.py` только проверяет
+Сервер PostgreSQL уже есть — в этом же LXC, общий с dsStalker; ArchiveBox подключается к `127.0.0.1:5432`. Для
+ArchiveBox — **отдельная база и отдельная роль** (`deploy/sql/create-db.sql`): роль владеет только своей базой, без
+`CREATEDB`/`SUPERUSER`. К базе dsStalker доступа нет: у неё отозван `CONNECT` от `PUBLIC` (по умолчанию он есть у
+всех ролей, а строка `host all all 127.0.0.1/32` в `pg_hba.conf` Ubuntu пускает любую роль к любой базе). SSL не
+нужен: трафик не выходит за loopback (`PGSSLMODE=disable`). База создаётся заранее — тогда `ensure_database_ready()` из `misc/db.py` только проверяет
 подключение.
 
 Настройка — штатная, без правок кода (`archivebox/config/common.py` `DatabaseConfig`):
 `ARCHIVEBOX_DATABASE_ENGINE=postgres`, `…_HOST`, `…_PORT`, `…_NAME`, `…_USER`, `…_PASSWORD` в
 `/srv/archivebox/archivebox.env` (его читают и юнит, и `deploy/bin/archivebox-cli`). Django подключается через
-psycopg 3, поэтому `sslmode` и пр. задаются переменными libpq (`PGSSLMODE=require`, `PGSSLROOTCERT=…`) там же.
+psycopg 3, поэтому `sslmode` и пр. задаются переменными libpq (`PGSSLMODE`, `PGSSLROOTCERT=…`) там же.
 `SECRET_KEY` Django upstream генерирует сам и хранит в БД (`Machine.config`).
 
 Миграции — штатные Django (`archivebox-cli init` / `archivebox-cli update --migrate-only`). Свои изменения схемы форка —
