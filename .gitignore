@@ -16,3 +16,7 @@ ArchiveBox.conf
 *.env
 !deploy/**/*.env.example
 index.sqlite3*
+
+# Local credentials (never commit)
+gittoken
+
