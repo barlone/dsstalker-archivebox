@@ -20,8 +20,13 @@
 1. **User namespaces** для песочницы Chrome: в конфиге контейнера `features: nesting=1`. Внутри LXC проверить:
    `unshare -Ur true && echo ok`. Без этого Chrome не запустится, а `--no-sandbox` не допускается.
 2. **cgroup v2 с делегированием** — иначе `MemoryMax=` юнита не работает и Chrome может уронить весь LXC.
-   Проверка после шага 9: `systemctl show ruleaks-archivebox -p MemoryMax` показывает `4294967296`, а
-   `cat /sys/fs/cgroup/system.slice/ruleaks-archivebox.service/memory.max` — то же число.
+   Проверка сейчас (до установки юнита): `stat -fc %T /sys/fs/cgroup` → `cgroup2fs`;
+   `cat /sys/fs/cgroup/cgroup.controllers` содержит `cpu memory pids`; временный юнит получает лимит:
+   `systemd-run --unit=cgtest -p MemoryMax=256M sleep 60`, затем
+   `cat /sys/fs/cgroup/system.slice/cgtest.service/memory.max` → `268435456`, `systemctl stop cgtest`.
+   Проверка после шага 10 (юнит установлен и запущен): `systemctl show ruleaks-archivebox -p MemoryMax` показывает
+   `4294967296`, а `cat /sys/fs/cgroup/system.slice/ruleaks-archivebox.service/memory.max` — то же число.
+   До шага 10 первая команда даёт `MemoryMax=infinity`, а файла нет: юнита ещё не существует.
 3. **nftables внутри LXC** (шаг 6). Если правила в непривилегированном контейнере не применяются — то же правило
    ставится на хосте по UID `archivebox` со сдвигом UID контейнера (ARCHITECTURE.md §6). Нужны модули
    `nft_fib_ipv4`/`nft_fib_ipv6` в ядре хоста (в Proxmox есть).
