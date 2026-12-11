@@ -139,7 +139,8 @@ nano /etc/nftables.d/archivebox-egress.nft
 ```
 
 Заменить `PG_HOST`, `DNS_HOST` (`127.0.0.53` при systemd-resolved, иначе резолвер из `/etc/resolv.conf`) и
-`LOCAL_DENY_PORTS` — порты **всех** сервисов, слушающих в контейнере (nginx 80/443, dsStalker, 5797 и прочие:
+`LOCAL_DENY_PORTS` — порты **всех** сервисов, слушающих в контейнере, кроме PostgreSQL 5432 и DNS 53 (на боевом LXC:
+sshd 22, postfix 25, dsStalker 3001, 5797, nginx сайта 8080 и плеера WACZ 8081; новый сервис — новый порт сюда;
 `ss -ltnup`). В `/etc/nftables.conf` добавить строку `include "/etc/nftables.d/*.nft"`, затем:
 
 ```bash

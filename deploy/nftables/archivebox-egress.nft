@@ -14,7 +14,8 @@ define PG_HOST = 127.0.0.1
 define DNS_HOST = 127.0.0.53
 # локальные сервисы, недоступные для archivebox: nginx, dsStalker, API самого ArchiveBox — на любом
 # собственном адресе контейнера (loopback и внешние IP), TCP и UDP (QUIC)
-define LOCAL_DENY_PORTS = { 80, 443, 3001, 5797 }
+# боевой LXC: sshd 22, postfix 25, dsStalker 3001, ArchiveBox 5797, nginx сайта 8080 и плеера WACZ 8081
+define LOCAL_DENY_PORTS = { 22, 25, 80, 443, 3001, 5797, 8080, 8081 }
 
 table inet archivebox_egress
 delete table inet archivebox_egress
