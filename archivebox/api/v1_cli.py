@@ -74,6 +74,8 @@ class AddCommandSchema(Schema):
     parser: str = "auto"
     plugins: str = ""
     persona: str = "Default"
+    # RuLeaks: egress channel (api/v1_ruleaks.py); None — RULEAKS_DEFAULT_CHANNEL
+    channel: str | None = None
     only_new: bool | None = None
     update: bool = False
     overwrite: bool = False
@@ -176,6 +178,12 @@ def cli_add(request: HttpRequest, args: AddCommandSchema):
         config_overrides["ONLY_NEW"] = bool(args.only_new)
     if args.update or args.overwrite:
         config_overrides["ONLY_NEW"] = False
+    # RuLeaks: the crawl's Chrome goes out through the chosen egress channel (crawl-frozen CHROME_ARGS_EXTRA).
+    from archivebox.api.v1_ruleaks import channel_chrome_args
+
+    channel_args = channel_chrome_args(args.channel)
+    if channel_args is not None:
+        config_overrides["CHROME_ARGS_EXTRA"] = channel_args
     submitted_urls: str | list[str] = args.urls
     if len(args.urls) == 1:
         try:

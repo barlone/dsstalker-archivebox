@@ -340,6 +340,11 @@ class ServerConfig(BaseConfigSet):
     # RuLeaks: plugins POST /api/v1/cli/add may request (comma-separated); requests with any other plugin or with an
     # empty list are rejected. Empty setting = no restriction (upstream behaviour). docs/ARCHITECTURE.md §5
     RULEAKS_API_ALLOWED_PLUGINS: str = Field(default="")
+    # RuLeaks: egress channels — JSON {name: {"label": …, "proxy": "socks5://<ip>:<port>"}} and the channel used when
+    # cli/add names none. Empty = no channels (Chrome goes out directly, upstream behaviour). api/v1_ruleaks.py,
+    # docs/ARCHITECTURE.md §6 «Каналы выхода»
+    RULEAKS_CHANNELS: str = Field(default="")
+    RULEAKS_DEFAULT_CHANNEL: str = Field(default="")
 
     ADMIN_USERNAME: str | None = Field(default=None)
     ADMIN_PASSWORD: str | None = Field(default=None)

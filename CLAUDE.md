@@ -65,7 +65,7 @@ Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; dsStalker's 
   host:5432 and DNS; loopback is open (Chrome's CDP uses a random 127.0.0.1 port) except the ports of other local
   services (dsStalker, nginx, ArchiveBox's own API 5797) on any local address. Upstream has no SSRF protection; this
   filter is it.
-- Egress channels (**planned, not implemented**; ARCHITECTURE.md §6 «Каналы выхода», DEPLOY.md step 12): exit VDS
+- Egress channels (ARCHITECTURE.md §6 «Каналы выхода», DEPLOY.md step 12; code in `api/v1_ruleaks.py`): exit VDS
   nodes reached over WireGuard (`deploy/wireguard/`, `deploy/exit-node/`), each a SOCKS5 (`microsocks`) on its tunnel
   address; a capture's Chrome gets `--proxy-server` of the chosen channel via crawl `CHROME_ARGS_EXTRA`; the
   `archivebox` uid may reach only those proxies (`archivebox-egress-channels.nft`, fail-closed); optional `direct`
@@ -108,14 +108,15 @@ in dsStalker is not written yet.
 
 `/api/v1/`, header `X-ArchiveBox-API-Key` (or Bearer; never `?api_key=`), one superuser service token:
 `POST cli/add` (`AddCommandSchema` in `api/v1_cli.py`: `urls`, `plugins` as a comma-separated string, `depth=0`,
-`persona="Default"`, no `tag`, `only_new=false`, `snapshot_max_size`, `crawl_timeout`; returns `crawl_id`),
+`persona="Default"`, no `tag`, `only_new=false`, `snapshot_max_size`, `crawl_timeout`, optional `channel`; returns
+`crawl_id`), `GET ruleaks/channels` (egress channels: `name`, `label`, `default`, `up`; never proxy addresses),
 `GET core/snapshots?crawl_id=…` (the only way to find the snapshot) / `GET core/snapshot/{id}` (`SnapshotSchema` in `api/v1_core.py`: `status`,
 `archiveresults`, `output_dir`, `output_size`), `GET core/archiveresults`, then `DELETE crawls/crawl/{crawl_id}`
 (snapshots, files, crawl dir with logs, rows). `output_dir` (RuLeaks field) is the
 absolute disk path; `archive_path` is a URL path, not a disk path. `DELETE core/snapshot/{id}` alone leaves the
 Crawl row with the target URL and the crawl dir.
 Changing these schemas breaks dsStalker — keep them backward compatible or change both projects together.
-dsStalker sends no tags and no dossier data — only URLs and the plugin list.
+dsStalker sends no tags and no dossier data — only URLs, the plugin list and the channel name.
 
 ## Fork policy
 
