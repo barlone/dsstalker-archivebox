@@ -153,6 +153,48 @@ def test_crawl_delete_removes_snapshot_files_crawl_dir_and_rows(client, api_admi
     assert not crawl_dir.exists()
 
 
+def test_crawl_delete_prunes_empty_date_and_domain_dirs(client, api_admin_user, api_headers):
+    """RuLeaks: empty users/<user>/{snapshots,crawls}/<date>/<domain>/ dirs would keep a dated list of target domains."""
+    from pathlib import Path
+
+    from archivebox.config.constants import CONSTANTS
+    from archivebox.core.models import Snapshot
+    from archivebox.crawls.models import Crawl
+
+    def capture(url):
+        crawl = Crawl.objects.create(urls=url, created_by=api_admin_user)
+        snapshot = Snapshot.objects.create(url=url, crawl=crawl)
+        (Path(snapshot.output_dir) / "title").mkdir(parents=True)
+        (Path(snapshot.output_dir) / "title" / "title.txt").write_text("captured", encoding="utf-8")
+        Path(crawl.output_dir).mkdir(parents=True, exist_ok=True)
+        (Path(crawl.output_dir) / "crawl.log").write_text(url, encoding="utf-8")
+        return crawl, Path(snapshot.output_dir), Path(crawl.output_dir)
+
+    gone_crawl, gone_snapshot_dir, gone_crawl_dir = capture("https://ruleaks-gone.example/page")
+    kept_crawl, kept_snapshot_dir, kept_crawl_dir = capture("https://ruleaks-kept.example/page")
+    user_dir = CONSTANTS.USERS_DIR / api_admin_user.username
+    for output_dir, kind in ((gone_snapshot_dir, "snapshots"), (gone_crawl_dir, "crawls")):
+        # users/<user>/<kind>/<date>/<domain>/<id>
+        assert output_dir.relative_to(user_dir).parts[0] == kind
+        assert output_dir.parent.name == "ruleaks-gone.example"
+
+    response = client.delete(f"/api/v1/crawls/crawl/{gone_crawl.id}", **api_headers)
+    assert response.status_code == 200, response.content
+
+    for gone_dir, kept_dir in ((gone_snapshot_dir, kept_snapshot_dir), (gone_crawl_dir, kept_crawl_dir)):
+        assert not gone_dir.parent.exists()  # domain dir of the deleted crawl
+        assert gone_dir.parent.parent.is_dir()  # date dir still holds the other domain
+        assert kept_dir.is_dir()
+
+    response = client.delete(f"/api/v1/crawls/crawl/{kept_crawl.id}", **api_headers)
+    assert response.status_code == 200, response.content
+
+    for kind, output_dir in (("snapshots", kept_snapshot_dir), ("crawls", kept_crawl_dir)):
+        assert not output_dir.parent.parent.exists()  # date dir
+        assert (user_dir / kind).is_dir()  # the per-user root stays
+        assert list((user_dir / kind).iterdir()) == []
+
+
 @pytest.mark.timeout(240)
 def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
     """RuLeaks: with RULEAKS_API_ALLOWED_PLUGINS set, only WACZ/PDF and their helpers can be requested."""

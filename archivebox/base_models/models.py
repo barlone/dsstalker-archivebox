@@ -407,8 +407,28 @@ class ModelWithOutputDir(ModelWithUUID):
             try:
                 path.lstat()
             except FileNotFoundError:
+                cls.prune_empty_user_storage_dirs(path.parent)
                 continue
             raise OSError(f"Output path still exists after deletion: {path}")
+
+    @staticmethod
+    def prune_empty_user_storage_dirs(parent: Path) -> None:
+        """RuLeaks: drop empty users/<user>/<kind>/<date>/<domain>/ dirs left by a deleted snapshot or crawl.
+
+        Otherwise the collection keeps a dated list of every target domain after the captures are deleted.
+        Only the <date> and <domain> levels are removed, and only when empty; a deleted plugin dir inside a
+        snapshot (deeper level) stops the walk at once, so a live snapshot dir is never touched.
+        """
+        users_dir = Path(os.path.abspath(CONSTANTS.USERS_DIR))
+        current = Path(os.path.abspath(parent))
+        if not current.is_relative_to(users_dir):
+            return
+        while len(current.relative_to(users_dir).parts) in (3, 4):  # <user>/<kind>/<date>[/<domain>]
+            try:
+                current.rmdir()
+            except OSError:  # not empty (another capture of this domain/date), already gone, or no permission
+                return
+            current = current.parent
 
     def schedule_delete_cleanup(self, *, using: str | None = None) -> None:
         """Capture output paths before DB deletion and remove them after commit."""

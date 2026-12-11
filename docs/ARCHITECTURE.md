@@ -104,7 +104,7 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 ```json
 {
   "urls": ["https://example.com/page"],
-  "plugins": "chrome,archivewebpage,pdf,title,favicon,headers,redirects,ssl,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "plugins": "chrome,archivewebpage,pdf,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
   "depth": 0,
   "parser": "url_list",
   "only_new": false,
@@ -144,13 +144,15 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 **3. Забрать файлы** — с диска, не по HTTP. Путь файла из `output_files` результата (как
 `ArchiveResult._resolve_output_file_path`): ключ с `"root_relative": true` или уже начинающийся с `<plugin>/` —
 `<output_dir>/<ключ>`; иначе `<output_dir>/<plugin>/<ключ>`. Ключи с `..` или абсолютные — отбрасывать. Для архива:
-`archivewebpage` → `*.wacz`, `pdf` → `output.pdf`; метаданные `title`/`headers`/`redirects`/`ssl` — маленькие
+`archivewebpage` → `*.wacz`, `pdf` → `output.pdf`; метаданные `title`/`headers`/`redirects` — маленькие
 JSON/текст, идут в `manifest.json`. dsStalker читает файлы правами группы на чтение `data/archive/` и считает sha256
 каждого. Путь брать только из `output_dir`, собственную сборку пути не делать.
 
 **4. Удалить** — после загрузки на Диск (или по сроку при сбое): `DELETE crawls/crawl/{crawl_id}` → 200
 `{"success": true, "crawl_id", "deleted_count", "deleted_snapshots"}`. Удаление синхронное: снимки, их файлы, папка
-crawl с логами и строки БД. 404 — уже удалён (считать успехом). `DELETE core/snapshot/{id}` **не использовать**:
+crawl с логами и строки БД, а также опустевшие каталоги `users/<user>/{snapshots,crawls}/<дата>/<домен>/` (правка
+форка в `ModelWithOutputDir.delete_output_paths`: upstream их оставлял — на диске копился датированный список
+доменов-целей). 404 — уже удалён (считать успехом). `DELETE core/snapshot/{id}` **не использовать**:
 он асинхронный и оставляет строку Crawl с URL цели и папку crawl. Если ответ `cli/add` потерян (таймаут, падение
 dsStalker до сохранения `crawl_id`), найти такой crawl нечем — его удалит `DELETE_AFTER=1d` на стороне ArchiveBox;
 задачу dsStalker ставит заново.
@@ -166,7 +168,7 @@ dsStalker передаёт **явный список** — никогда «вс
 **Поддерживаются два формата архива: WACZ и PDF.** Разрешены только:
 - форматы — `archivewebpage` (WACZ: страница со всеми ресурсами, воспроизводится в ReplayWeb.page) и `pdf`;
 - браузер — `chrome` (общий для обоих);
-- метаданные для карточки архива и `manifest.json` — `title`, `favicon`, `headers`, `redirects`, `ssl`;
+- метаданные для карточки архива и `manifest.json` — `title`, `favicon`, `headers`, `redirects` (`ssl` в abx-plugins 0.9.77 — пустое пространство имён без хуков, не передаётся);
 - очистка страницы перед снятием — `modalcloser`, `istilldontcareaboutcookies` (баннеры кук), `ublock` (реклама,
   трекеры), `infiniscroll` (догрузка ленты).
 
@@ -312,7 +314,7 @@ psycopg 3, поэтому `sslmode` и пр. задаются переменны
   (в статусе «Testing» refresh-токен живёт 7 дней). Picker требует правок CSP в nginx (`apis.google.com`,
   `docs.google.com`).
 - **Что загружается.** Два файла архива — `.wacz` и `.pdf` (или один из них), плюс `manifest.json` (URL, время,
-  версии форка/плагинов, статусы плагинов, метаданные `title`/`headers`/`redirects`/`ssl`, sha256 каждого файла). Папка на Диске: `<выбранная папка>/<досье>/<домен> <дата>/`.
+  версии форка/плагинов, статусы плагинов, метаданные `title`/`headers`/`redirects`, sha256 каждого файла). Папка на Диске: `<выбранная папка>/<досье>/<домен> <дата>/`.
 - **Запись в досье.** У веб-ссылки (`LinkItem`) — список архивов: дата, статусы, Drive file ids, sha256, размеры.
   При открытии файл сверяется с sha256 — пользователь может подменить файл на Диске.
 - **Просмотр.** Drive не показывает HTML: dsStalker скачивает файл токеном владельца и показывает в

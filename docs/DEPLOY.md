@@ -256,7 +256,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "$H" -H 'Content-Type: application/j
 
 # настоящий захват WACZ + PDF
 curl -s -H "$H" -H 'Content-Type: application/json' -d '{"urls":["https://example.com/"],
-  "plugins":"chrome,archivewebpage,pdf,title,favicon,headers,redirects,ssl,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "plugins":"chrome,archivewebpage,pdf,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
   "depth":0,"parser":"url_list","only_new":false,"persona":"Default"}' http://127.0.0.1:5797/api/v1/cli/add
 # → result.crawl_id; ждать status == "sealed":
 curl -s -H "$H" "http://127.0.0.1:5797/api/v1/core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true"
