@@ -1,0 +1,29 @@
+# Канал direct (по желанию): SOCKS5 в LXC на 127.0.0.1:1080, выход с адреса гипервизора.
+# Куда он может соединяться — archivebox-direct-egress.nft (только публичный интернет).
+#   useradd --system --no-create-home --shell /usr/sbin/nologin archivebox-direct
+#   install -m 644 deploy/systemd/archivebox-direct-socks.service /etc/systemd/system/
+#   systemctl enable --now archivebox-direct-socks
+[Unit]
+Description=RuLeaks.ArchiveBox direct channel (SOCKS5 on 127.0.0.1:1080)
+After=network-online.target nftables.service
+Requires=nftables.service
+
+[Service]
+User=archivebox-direct
+Group=archivebox-direct
+ExecStart=/usr/bin/microsocks -q -i 127.0.0.1 -p 1080
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target

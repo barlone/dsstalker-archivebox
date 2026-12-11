@@ -1,0 +1,30 @@
+# /etc/systemd/system/microsocks.service на выходном узле: SOCKS5 только на адресе туннеля.
+# Доступ — только с 10.77.0.1 (exit-node.nft); куда прокси может соединяться — там же (SSRF).
+#   useradd --system --no-create-home --shell /usr/sbin/nologin microsocks
+#   systemctl enable --now microsocks
+[Unit]
+Description=SOCKS5 exit for RuLeaks.ArchiveBox channel
+After=wg-quick@wg0.service nftables.service
+Requires=wg-quick@wg0.service nftables.service
+
+[Service]
+User=microsocks
+Group=microsocks
+# адрес узла в туннеле
+ExecStart=/usr/bin/microsocks -q -i 10.77.0.2 -p 1080
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=512
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

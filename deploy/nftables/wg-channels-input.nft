@@ -1,0 +1,15 @@
+#!/usr/sbin/nft -f
+# Туннели к выходным узлам: с wg0 в LXC не принимаются новые соединения. Выход получает от Chrome любой адрес —
+# без этого запрос к 10.77.0.1:<порт> через прокси попал бы в API ArchiveBox, dsStalker или sshd контейнера.
+#   install -m 644 deploy/nftables/wg-channels-input.nft /etc/nftables.d/
+
+table inet wg_channels_input
+delete table inet wg_channels_input
+
+table inet wg_channels_input {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "wg0" ct state established,related accept
+        iifname "wg0" counter drop
+    }
+}

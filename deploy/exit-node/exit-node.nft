@@ -1,0 +1,53 @@
+#!/usr/sbin/nft -f
+# Выходной узел канала (VDS): /etc/nftables.conf целиком (заменяет дистрибутивный). docs/ARCHITECTURE.md §6.
+# Снаружи — только SSH (с адресов администратора) и WireGuard с адреса гипервизора; SOCKS — только из туннеля от LXC.
+# microsocks соединяется только с публичным интернетом: прокси получает любой адрес от Chrome (SSRF).
+
+define HYPERVISOR_IP = 217.12.199.187
+# откуда разрешён SSH (адрес/сеть администратора; пусто нельзя — потеряете доступ)
+define SSH_FROM = { 0.0.0.0/0 }
+define SOCKS_USER = "microsocks"
+
+flush ruleset
+
+table inet exit_node {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif lo accept
+        ct state established,related accept
+        ct state invalid drop
+        meta l4proto { icmp, ipv6-icmp } accept
+        ip saddr $SSH_FROM tcp dport 22 accept
+        ip saddr $HYPERVISOR_IP udp dport 51820 accept
+        iifname "wg0" ip saddr 10.77.0.1 tcp dport 1080 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid $SOCKS_USER jump socks_out
+    }
+
+    chain socks_out {
+        ct state established,related accept
+        # резолвер узла (systemd-resolved); имена разрешает microsocks
+        ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+        fib daddr type local drop
+        ip daddr 127.0.0.0/8 drop
+        ip6 daddr ::1 drop
+        oifname "wg0" drop
+        ip daddr {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12,
+            192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+            203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
+        } drop
+        ip6 daddr {
+            ::/128, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32,
+            2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, ff00::/8
+        } drop
+        accept
+    }
+}

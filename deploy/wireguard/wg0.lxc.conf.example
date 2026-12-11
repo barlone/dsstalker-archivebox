@@ -1,0 +1,24 @@
+# /etc/wireguard/wg0.conf в LXC (root:root 600). Туннели к выходным узлам каналов (docs/ARCHITECTURE.md §6).
+# Ключ: umask 077; wg genkey | tee /etc/wireguard/lxc.key | wg pubkey > /etc/wireguard/lxc.pub
+# Запуск: systemctl enable --now wg-quick@wg0
+# Маршрута в интернет через туннель нет: AllowedIPs пиров — только их адреса в 10.77.0.0/24; выход выбирает
+# Chrome захвата адресом прокси (--proxy-server=socks5://10.77.0.N:1080).
+
+[Interface]
+Address = 10.77.0.1/24
+PrivateKey = <содержимое /etc/wireguard/lxc.key>
+
+# --- канал bg-sofia: VDS Болгария ---------------------------------------------------------------------------
+[Peer]
+PublicKey = <wg pubkey узла>
+Endpoint = <публичный IP узла>:51820
+AllowedIPs = 10.77.0.2/32
+# LXC за NAT гипервизора: туннель держит LXC
+PersistentKeepalive = 25
+
+# --- следующий канал: 10.77.0.3 и т.д. -----------------------------------------------------------------------
+# [Peer]
+# PublicKey = …
+# Endpoint = …:51820
+# AllowedIPs = 10.77.0.3/32
+# PersistentKeepalive = 25

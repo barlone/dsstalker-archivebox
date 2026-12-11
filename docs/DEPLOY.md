@@ -280,6 +280,97 @@ curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>  
 Если `pdf` или `archivewebpage` в `archiveresults` со статусом `failed` — текст ошибки в `output_str`; частые
 причины: нет user namespaces (Chrome не стартует), нет системных библиотек, мало `/dev/shm`.
 
+## 12. Каналы выхода (план — код форка и dsStalker ещё не готовы)
+
+Схема и все решения — `docs/ARCHITECTURE.md` §6, «Каналы выхода». Пока форк не принимает `channel`, шаги А–Б
+можно сделать заранее (туннели и прокси ничего не ломают), а **шаг В (фильтр «только каналы») — только вместе с
+кодом**: без него Chrome захвата пойдёт напрямую, а фильтр это запретит — захваты перестанут получаться.
+
+Адреса: LXC в туннелях — `10.77.0.1`, узел N — `10.77.0.N` (Болгария — `10.77.0.2`), SOCKS5 — порт 1080.
+
+### А. Выходной узел (на каждом VDS)
+
+Debian 12 / Ubuntu 24.04, ничего постороннего. SSH держать открытым во второй сессии, пока не проверен вход заново.
+
+```bash
+apt install --no-install-recommends wireguard-tools microsocks nftables
+umask 077; wg genkey | tee /etc/wireguard/node.key | wg pubkey > /etc/wireguard/node.pub
+nano /etc/wireguard/wg0.conf          # по deploy/exit-node/wg0.conf.example: Address 10.77.0.N, ключ узла, ключ LXC
+nano /etc/nftables.conf               # = deploy/exit-node/exit-node.nft: HYPERVISOR_IP, SSH_FROM — свои
+nft -c -f /etc/nftables.conf && systemctl enable --now nftables && systemctl restart nftables
+useradd --system --no-create-home --shell /usr/sbin/nologin microsocks
+nano /etc/systemd/system/microsocks.service   # = deploy/exit-node/microsocks.service, -i 10.77.0.N
+systemctl daemon-reload && systemctl enable --now wg-quick@wg0 microsocks
+ss -ltnp | grep 1080                  # → только 10.77.0.N:1080
+```
+
+Прежде чем добавлять канал: открываются ли с узла нужные сайты (`curl -sI --max-time 15 https://<сайт>/`) — узел
+в другой стране не поможет с сайтами, закрытыми для неё. PTR узла — без имени проекта.
+
+### Б. LXC: туннели и канал direct
+
+```bash
+ip link add wgtest type wireguard && ip link del wgtest && echo "wireguard в LXC работает"
+apt install --no-install-recommends wireguard-tools microsocks
+umask 077; wg genkey | tee /etc/wireguard/lxc.key | wg pubkey > /etc/wireguard/lxc.pub
+nano /etc/wireguard/wg0.conf          # по deploy/wireguard/wg0.lxc.conf.example: [Peer] на каждый узел
+install -m 644 /srv/archivebox/app/deploy/nftables/wg-channels-input.nft /etc/nftables.d/
+nft -c -f /etc/nftables.conf && systemctl reload nftables
+systemctl enable --now wg-quick@wg0
+wg show                               # у каждого пира — latest handshake
+curl -m10 -sS -x socks5h://10.77.0.2:1080 -o /dev/null -w '%{http_code}\n' https://example.com/   # от root → 200
+```
+
+Если `ip link add … type wireguard` в LXC запрещён — туннель на гипервизоре (`wg0` там, маршрут `10.77.0.0/24`
+через `vmbr192` на `192.168.0.209`) или `wireguard-go` в LXC; решить до шага В.
+
+Канал direct (выход с адреса гипервизора) — по желанию:
+
+```bash
+useradd --system --no-create-home --shell /usr/sbin/nologin archivebox-direct
+install -m 644 /srv/archivebox/app/deploy/nftables/archivebox-direct-egress.nft /etc/nftables.d/
+install -m 644 /srv/archivebox/app/deploy/systemd/archivebox-direct-socks.service /etc/systemd/system/
+nft -c -f /etc/nftables.conf && systemctl reload nftables
+systemctl daemon-reload && systemctl enable --now archivebox-direct-socks
+curl -m10 -sS -x socks5h://127.0.0.1:1080 -o /dev/null -w '%{http_code}\n' https://example.com/   # → 200
+curl -m5 -sS -x socks5h://127.0.0.1:1080 http://127.0.0.1:3001/ ; echo "→ должно оборваться"
+```
+
+### В. Фильтр «только каналы» (вместе с кодом форка)
+
+```bash
+install -d /etc/nftables.maintenance
+mv /etc/nftables.d/archivebox-egress.nft /etc/nftables.maintenance/
+install -m 644 /srv/archivebox/app/deploy/nftables/archivebox-egress-channels.nft /etc/nftables.d/
+nano /etc/nftables.d/archivebox-egress-channels.nft   # CHANNEL_PROXIES — все узлы; LOCAL_DENY_PORTS — как было + 53
+nft -c -f /etc/nftables.conf && systemctl reload nftables
+sudo -u archivebox curl -m5 -sS https://example.com/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m5 -sS http://1.1.1.1/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m10 -sS -x socks5h://10.77.0.2:1080 -o /dev/null -w '%{http_code}\n' https://example.com/  # → 200
+sudo -u archivebox curl -m10 -sS -x socks5h://10.77.0.2:1080 http://10.77.0.1:5797/ ; echo "→ должно оборваться"
+sudo -u archivebox curl -m10 -sS -x socks5h://10.77.0.2:1080 http://169.254.169.254/ ; echo "→ должно оборваться"
+```
+
+В `/srv/archivebox/archivebox.env` — `RULEAKS_CHANNELS`, `RULEAKS_DEFAULT_CHANNEL` (`deploy/archivebox.env.example`),
+`systemctl restart ruleaks-archivebox`. Проверка после захвата через канал: адрес, который видел сайт, — адрес узла
+(на узле `ss -tnp | grep microsocks` во время захвата), а счётчик `counter drop` в
+`nft list chain inet archivebox_egress archivebox_out` не растёт — Chrome не пытался выйти мимо прокси.
+
+**Обслуживание** (`archivebox-cli install`, обновление расширений) идёт мимо каналов — на время установки прежний
+фильтр, потом снова каналы:
+
+```bash
+nft -f /etc/nftables.maintenance/archivebox-egress.nft
+archivebox-cli install
+nft -f /etc/nftables.d/archivebox-egress-channels.nft
+```
+
+### Г. Новый канал
+
+Узел по шагу А (следующий `10.77.0.N`), в LXC — `[Peer]` в `/etc/wireguard/wg0.conf` и
+`wg syncconf wg0 <(wg-quick strip wg0)`, адрес в `CHANNEL_PROXIES` и `systemctl reload nftables`, канал в
+`RULEAKS_CHANNELS` и `systemctl restart ruleaks-archivebox`. Код не меняется. Убрать канал — в обратном порядке.
+
 ## Обновление
 
 ```bash

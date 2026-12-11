@@ -65,6 +65,11 @@ Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; dsStalker's 
   host:5432 and DNS; loopback is open (Chrome's CDP uses a random 127.0.0.1 port) except the ports of other local
   services (dsStalker, nginx, ArchiveBox's own API 5797) on any local address. Upstream has no SSRF protection; this
   filter is it.
+- Egress channels (**planned, not implemented**; ARCHITECTURE.md §6 «Каналы выхода», DEPLOY.md step 12): exit VDS
+  nodes reached over WireGuard (`deploy/wireguard/`, `deploy/exit-node/`), each a SOCKS5 (`microsocks`) on its tunnel
+  address; a capture's Chrome gets `--proxy-server` of the chosen channel via crawl `CHROME_ARGS_EXTRA`; the
+  `archivebox` uid may reach only those proxies (`archivebox-egress-channels.nft`, fail-closed); optional `direct`
+  channel = local microsocks as `archivebox-direct`. Registry: `RULEAKS_CHANNELS` / `RULEAKS_DEFAULT_CHANNEL`.
 
 Keep the API on 127.0.0.1 and never proxy it through nginx: some upstream endpoints are `auth=None`
 (`auth/get_api_token`, `crawls/crawl/{id}/files/*`, `core/snapshot/{id}/screencast.jpg`, `core/tags/autocomplete/`).

@@ -1,0 +1,13 @@
+# /etc/wireguard/wg0.conf на выходном узле (VDS) канала (root:root 600). N — номер узла: 10.77.0.N.
+# Ключ: umask 077; wg genkey | tee /etc/wireguard/node.key | wg pubkey > /etc/wireguard/node.pub
+# Запуск: systemctl enable --now wg-quick@wg0
+
+[Interface]
+Address = 10.77.0.2/24
+ListenPort = 51820
+PrivateKey = <содержимое /etc/wireguard/node.key>
+
+# LXC dsstalker (за NAT гипервизора: Endpoint не нужен, туннель открывает LXC)
+[Peer]
+PublicKey = <содержимое /etc/wireguard/lxc.pub из LXC>
+AllowedIPs = 10.77.0.1/32

@@ -1,0 +1,43 @@
+#!/usr/sbin/nft -f
+# Канал direct: microsocks на 127.0.0.1:1080 от пользователя archivebox-direct выпускает захваты с адреса
+# гипервизора (docs/ARCHITECTURE.md §6, «Каналы выхода»). Тот же SSRF-фильтр, что был у archivebox
+# (archivebox-egress.nft): только публичный интернет. Своя таблица — остаётся и во время обслуживания.
+# Без канала direct (только VDS) этот файл и archivebox-direct-socks.service не нужны.
+#   install -m 644 deploy/nftables/archivebox-direct-egress.nft /etc/nftables.d/
+
+define DIRECT_USER = "archivebox-direct"
+define DNS_HOST = 127.0.0.53
+define LOCAL_DENY_PORTS = { 22, 25, 80, 443, 1080, 3001, 5797, 8080, 8081 }
+
+table inet archivebox_direct_egress
+delete table inet archivebox_direct_egress
+
+table inet archivebox_direct_egress {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid $DIRECT_USER jump direct_out
+    }
+
+    chain direct_out {
+        ct state established,related accept
+        # microsocks разрешает имена сам (Chrome передаёт их прокси) — нужен резолвер
+        ip daddr $DNS_HOST meta l4proto { tcp, udp } th dport 53 accept
+
+        # loopback и собственные адреса LXC — нет: «localhost» из досье не попадает в сервисы контейнера
+        fib daddr type local drop
+        ip daddr 127.0.0.0/8 drop
+        ip6 daddr ::1 drop
+
+        ip daddr {
+            0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12,
+            192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24,
+            203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4
+        } drop
+        ip6 daddr {
+            ::/128, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32,
+            2001:db8::/32, 2002::/16, fc00::/7, fe80::/10, ff00::/8
+        } drop
+
+        accept
+    }
+}
