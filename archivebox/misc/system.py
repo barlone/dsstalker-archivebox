@@ -4,7 +4,9 @@ __package__ = "archivebox.misc"
 # Requires archivebox.config (uses get_config for permissions/output settings).
 # Not safe to import pre-bootstrap.
 
+import logging
 import os
+import stat
 
 from json import dump
 from pathlib import Path
@@ -50,6 +52,45 @@ def atomic_write(path: Path | str, contents: dict | str | bytes, overwrite: bool
     # set file permissions
     config = config or get_config(**config_kwargs)
     os.chmod(path, int(config.OUTPUT_PERMISSIONS, base=8))
+
+
+def share_outputs_with_dir_group(root: Path | str, config=None) -> None:
+    """RuLeaks: give files moved into a setgid output dir that dir's group and OUTPUT_PERMISSIONS group read.
+
+    A setgid dir (archive/users/<user>/ with the reader group, docs/DEPLOY.md step 8) passes its group only to files
+    created in it. archivewebpage renames its WACZ in from Chrome's runtime downloads dir, so the file keeps the
+    service's own group and the reader (dsStalker) gets EACCES. No setgid on root (upstream layout) — no-op.
+    Symlinks are not followed: .persona points to the local Chrome profile copy, which stays private.
+    """
+    root = Path(root)
+    try:
+        root_stat = root.stat()
+    except FileNotFoundError:
+        return
+    if not root_stat.st_mode & stat.S_ISGID:
+        return
+    group_bits = int((config or get_config()).OUTPUT_PERMISSIONS, base=8) & stat.S_IRGRP
+    file_bits = group_bits
+    dir_bits = stat.S_ISGID | (group_bits | stat.S_IXGRP if group_bits else 0)
+
+    def fix(path: str, extra_bits: int) -> None:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return
+        try:
+            if st.st_gid != root_stat.st_gid:
+                os.chown(path, -1, root_stat.st_gid, follow_symlinks=False)
+            mode = stat.S_IMODE(st.st_mode)
+            if mode | extra_bits != mode or st.st_gid != root_stat.st_gid:  # chown may drop setgid
+                os.chmod(path, mode | extra_bits)
+        except PermissionError as err:  # the service user must be a member of the group
+            logging.getLogger(__name__).warning("cannot give %s group %s: %s", path, root_stat.st_gid, err)
+
+    for dirpath, dirnames, filenames in os.walk(root):  # followlinks=False: symlinked dirs are listed, not entered
+        for name in dirnames:
+            fix(os.path.join(dirpath, name), dir_bits)
+        for name in filenames:
+            fix(os.path.join(dirpath, name), file_bits)
 
 
 @enforce_types

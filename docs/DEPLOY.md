@@ -60,6 +60,7 @@ apt install -y git curl ca-certificates sudo nftables poppler-utils \
 useradd --system --home-dir /srv/archivebox/home --shell /usr/sbin/nologin archivebox
 groupadd --system archivebox-read
 usermod -aG archivebox-read <пользователь dsStalker>     # например foottracker
+usermod -aG archivebox-read archivebox                    # чтобы сервис мог отдать группе перенесённые файлы (шаг 8)
 
 install -d -o root       -g root        -m 711 /srv/archivebox
 install -d -o root       -g root        -m 755 /srv/archivebox/app /srv/archivebox/python
@@ -213,7 +214,16 @@ cd /srv/archivebox/data/archive/users/ruleaks
 chgrp -R archivebox-read . && find . -type d -exec chmod g+s {} +
 ```
 
-Проверка — после захвата на шаге 11: `sudo -u foottracker head -c 4 <output_dir>/pdf/output.pdf` → `%PDF`.
+Setgid передаёт группу только файлам, созданным в каталоге. WACZ создаёт Chrome во временной копии персоны
+(`TMP_DIR/personas/…/chrome_downloads`), и плагин `archivewebpage` переносит его в снимок через `rename()` — файл
+остаётся с группой `archivebox`, и dsStalker получает `EACCES`. Поэтому перед `sealed` форк отдаёт такие файлы
+группе каталога снимка (`share_outputs_with_dir_group` в `misc/system.py`). Сменить группу файла процесс может
+только на свою, поэтому `archivebox` должен состоять в `archivebox-read` (шаг 2); если сервис был запущен до
+`usermod`, — `systemctl restart ruleaks-archivebox`. Иначе в журнале службы: `cannot give … group …`.
+Ставить группу на `personas/Default/chrome_downloads` бесполезно: Chrome пишет не туда.
+
+Проверка — после захвата на шаге 11: `sudo -u foottracker head -c 4 <output_dir>/pdf/output.pdf` → `%PDF` и
+`sudo -u foottracker head -c 2 <output_dir>/archivewebpage/archivewebpage.wacz` → `PK`.
 
 ## 9. Служебный пользователь API и токен
 

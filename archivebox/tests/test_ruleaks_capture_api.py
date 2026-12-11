@@ -195,6 +195,63 @@ def test_crawl_delete_prunes_empty_date_and_domain_dirs(client, api_admin_user, 
         assert list((user_dir / kind).iterdir()) == []
 
 
+def test_seal_gives_moved_in_outputs_the_setgid_group_of_the_snapshot_dir(api_admin_user, tmp_path):
+    """RuLeaks: archivewebpage renames its WACZ in from Chrome's runtime downloads dir, so the file keeps the service's
+    own group instead of inheriting the reader group (archivebox-read) from the setgid snapshot dir: dsStalker got
+    EACCES on archivewebpage.wacz while the PDF, written in place, was readable."""
+    import os
+    import stat
+    from pathlib import Path
+
+    from archivebox.core.models import Snapshot
+    from archivebox.crawls.models import Crawl
+
+    own_gid = os.getegid()
+    other_gids = [1] if os.geteuid() == 0 else [gid for gid in os.getgroups() if gid != own_gid]
+    assert other_gids, "needs a supplementary group to stand in for archivebox-read"
+    reader_gid = other_gids[0]
+
+    def capture(url, *, setgid):
+        crawl = Crawl.objects.create(urls=url, created_by=api_admin_user)
+        snapshot = Snapshot.objects.create(url=url, crawl=crawl)
+        snapshot_dir = Path(snapshot.output_dir)
+        snapshot_dir.mkdir(parents=True)
+        os.chown(snapshot_dir, -1, reader_gid)
+        os.chmod(snapshot_dir, 0o2750 if setgid else 0o750)
+        (snapshot_dir / "archivewebpage").mkdir()
+        # Chrome writes the download outside the snapshot dir; the hook then renames it in.
+        downloads = tmp_path / f"chrome_downloads-{snapshot.id}"
+        downloads.mkdir()
+        download = downloads / "archivewebpage-1-2.wacz"
+        download.write_bytes(b"PK\x03\x04wacz")
+        os.chmod(download, 0o600)
+        wacz = snapshot_dir / "archivewebpage" / "archivewebpage.wacz"
+        os.rename(download, wacz)
+        # .persona links to the local runtime copy (Chrome profile): it must not be followed.
+        runtime = tmp_path / f"persona-{snapshot.id}"
+        runtime.mkdir()
+        (runtime / "Cookies").write_bytes(b"secret")
+        os.chmod(runtime / "Cookies", 0o600)
+        (snapshot_dir / ".persona").symlink_to(runtime, target_is_directory=True)
+        return snapshot, wacz, runtime / "Cookies"
+
+    snapshot, wacz, cookies = capture("https://ruleaks-wacz.example/page", setgid=True)
+    assert wacz.stat().st_gid == own_gid  # the bug: rename keeps the creator's group
+
+    snapshot.finalize_output_metadata()
+
+    assert wacz.stat().st_gid == reader_gid
+    assert wacz.stat().st_mode & stat.S_IRGRP
+    plugin_dir = wacz.parent.stat()
+    assert plugin_dir.st_gid == reader_gid and plugin_dir.st_mode & stat.S_ISGID
+    assert cookies.stat().st_gid == own_gid and stat.S_IMODE(cookies.stat().st_mode) == 0o600
+
+    # Upstream layout (no setgid on the snapshot dir): nothing is regrouped or widened.
+    plain_snapshot, plain_wacz, _ = capture("https://ruleaks-plain.example/page", setgid=False)
+    plain_snapshot.finalize_output_metadata()
+    assert plain_wacz.stat().st_gid == own_gid and stat.S_IMODE(plain_wacz.stat().st_mode) == 0o600
+
+
 @pytest.mark.timeout(240)
 def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
     """RuLeaks: with RULEAKS_API_ALLOWED_PLUGINS set, only WACZ/PDF and their helpers can be requested."""

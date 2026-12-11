@@ -37,7 +37,7 @@ from archivebox.config import CONSTANTS
 from archivebox.config.common import get_config, rprint
 from archivebox.crawls.models import Crawl
 from archivebox.machine.models import Binary
-from archivebox.misc.system import atomic_write
+from archivebox.misc.system import atomic_write, share_outputs_with_dir_group
 from archivebox.misc.util import (
     domain as url_domain,
 )
@@ -3079,6 +3079,9 @@ class Snapshot(ModelWithDeleteAfter, ModelWithOutputDir, ModelWithConfig, ModelW
         if output_dir_exists:
             for pid_file in output_dir.glob("**/*.pid"):
                 pid_file.unlink(missing_ok=True)
+            # RuLeaks: outputs moved in from elsewhere (archivewebpage's WACZ) get the reader group of the
+            # setgid snapshot dir before the snapshot is sealed and the client reads it.
+            share_outputs_with_dir_group(output_dir)
 
             # Reconcile late background output without re-running hook-record
             # dispatch. The abx-dl event projector is the sole status owner.

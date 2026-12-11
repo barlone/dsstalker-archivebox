@@ -220,6 +220,10 @@ WAF. Профили с куками (`personas`) — отдельное реше
   (`config/django.py`) поверх `UMask=` юнита, а upstream 644 открыл бы файлы снимков всем пользователям LXC.
   Выше по пути у прочих только `x`. Ставить группу на `archive/users` бесполезно: каждая команда ArchiveBox
   возвращает ему группу `archivebox` (`create_and_chown_dir`), а `init` снимает setgid с `archive` и `archive/users`.
+  Файлы, перенесённые в снимок через `rename()` (WACZ: Chrome скачивает его во временную копию персоны), setgid не
+  наследуют — перед `sealed` форк отдаёт их группе каталога снимка с чтением по `OUTPUT_PERMISSIONS`
+  (`share_outputs_with_dir_group`, `misc/system.py`; без setgid на каталоге — ничего не делает, симлинк `.persona`
+  не обходится). Для этого `archivebox` сам входит в `archivebox-read`.
 - **Окружение.** Всё — в `/srv/archivebox/archivebox.env` (600) по образцу `deploy/archivebox.env.example`: БД,
   каталоги, список «всегда выключено» (§5). Ручные команды — только через `deploy/bin/archivebox-cli` (тот же файл
   окружения): без `ARCHIVEBOX_DATABASE_ENGINE=postgres` `archivebox init` молча создаст SQLite-коллекцию.
