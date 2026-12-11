@@ -127,6 +127,7 @@ nano /srv/archivebox/archivebox.env
 
 ```bash
 install -m 755 /srv/archivebox/app/deploy/bin/archivebox-cli /usr/local/bin/
+install -m 755 /srv/archivebox/app/deploy/bin/archivebox-update /usr/local/bin/   # обновление кода, раздел «Обновление»
 ```
 
 Дальше все команды ArchiveBox — **только через `archivebox-cli`**: голый `archivebox init` без окружения молча
@@ -403,17 +404,20 @@ nft -f /etc/nftables.d/archivebox-egress-channels.nft
 
 ## Обновление
 
+От root, одной командой:
+
 ```bash
-umask 022                      # иначе новые и изменённые файлы root недоступны archivebox (PermissionError)
-cd /srv/archivebox/app
-git pull
-UV_PYTHON_INSTALL_DIR=/srv/archivebox/python uv sync --frozen --no-dev --python 3.13
-find /srv/archivebox/app ! -perm -o+r | head   # → пусто; иначе: chmod -R go+rX /srv/archivebox/app
-archivebox-cli init            # применяет миграции; права users/ruleaks (шаг 8) не трогает
-archivebox-cli install         # если сменились версии плагинов
-systemctl restart ruleaks-archivebox
-journalctl -u ruleaks-archivebox -n 200 | grep "RuLeaks.ArchiveBox commit" | tail -1   # = git log -1 --format=%h
+archivebox-update              # или archivebox-update --install, если сменились версии плагинов
 ```
+
+Скрипт (`deploy/bin/archivebox-update`): `umask 022`, `git pull --ff-only`, `uv sync --frozen --no-dev`,
+`chmod -R go+rX /srv/archivebox/app`, `archivebox-cli init` (миграции; права `users/ruleaks` из шага 8 не трогает),
+перезапуск службы и проверка, что в логе появилась строка `RuLeaks.ArchiveBox commit <HEAD>`; иначе печатает хвост
+лога и выходит с ошибкой. Вручную `git pull` не делать: при строгой umask root (077/027) новые и изменённые файлы
+остаются без чтения для `archivebox`, и служба падает с `PermissionError` на импорте. Если это уже случилось —
+`chmod -R go+rX /srv/archivebox/app && systemctl restart ruleaks-archivebox`.
+
+Сам скрипт обновляется вместе с кодом; после его изменения — повторить `install` из шага 5.
 
 Перед обновлением upstream-версии внутри форка — `docs/ARCHITECTURE.md` §9: пройти список плагинов и
 `RULEAKS_FORBIDDEN_PLUGINS`.

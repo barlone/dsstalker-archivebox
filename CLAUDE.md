@@ -55,6 +55,9 @@ Chrome/npm caches `/srv/archivebox/home`, system user `archivebox`; dsStalker's 
   `SEARCH_BACKEND_ENGINE=sonic`, binaries in `~/.config/abx/lib` (hidden by `ProtectHome`).
 - `deploy/bin/archivebox-cli` — run manual commands (`init --install`, `update --migrate-only`, `config`) with the
   same env file; plain `archivebox init` without `ARCHIVEBOX_DATABASE_ENGINE` silently creates a SQLite collection.
+- `deploy/bin/archivebox-update` — the only way to update code on the server (root): `umask 022`, pull, `uv sync`,
+  `chmod -R go+rX` (root's strict umask left pulled files unreadable → `PermissionError` on import), `init`, restart,
+  then checks the log's `RuLeaks.ArchiveBox commit` line against `HEAD`.
 - `deploy/sql/create-db.sql` — own role + database on the existing PostgreSQL server in the same LXC (127.0.0.1, no
   SSL; no CREATEDB; dsStalker's DB has `CONNECT` revoked from `PUBLIC`). Create the DB beforehand; `misc/db.py` `ensure_database_ready()` then only checks the connection.
 - `deploy/systemd/ruleaks-archivebox.service` — `archivebox server`, memory/CPU/task limits (Chrome must not OOM the

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# RuLeaks.ArchiveBox — обновление кода на сервере (docs/DEPLOY.md, «Обновление»), от root.
+#   install -m 755 deploy/bin/archivebox-update /usr/local/bin/
+#   archivebox-update              # git pull, uv sync, права, миграции, перезапуск, проверка версии в логе
+#   archivebox-update --install    # то же + archivebox-cli install (сменились версии плагинов или их бинари)
+# Код принадлежит root, сервис читает его как archivebox. При строгой umask root (077/027) git pull создаёт новые и
+# изменённые файлы без чтения для остальных — служба падает с PermissionError на импорте. Поэтому umask 022 и
+# chmod go+rX после каждого обновления.
+set -euo pipefail
+
+APP_DIR=${ARCHIVEBOX_APP_DIR:-/srv/archivebox/app}
+SERVICE=${ARCHIVEBOX_SERVICE:-ruleaks-archivebox}
+export UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-/srv/archivebox/python}
+
+if [ "$(id -u)" != 0 ]; then
+    echo "archivebox-update: запускать от root" >&2
+    exit 1
+fi
+umask 022
+
+cd "$APP_DIR"
+git pull --ff-only
+uv sync --frozen --no-dev --python 3.13
+# файлы, созданные раньше под строгой umask; X — исполнение только каталогам и уже исполняемым файлам (хукам)
+chmod -R go+rX "$APP_DIR"
+
+archivebox-cli init                 # миграции; права users/ruleaks (шаг 8) не трогает
+if [ "${1:-}" = "--install" ]; then
+    archivebox-cli install
+fi
+
+expected="RuLeaks.ArchiveBox commit $(git rev-parse --short=12 HEAD)"
+since=$(date '+%Y-%m-%d %H:%M:%S')
+systemctl restart "$SERVICE"
+
+# строка версии — первая строка archivebox server (config/version.py get_RULEAKS_VERSION_LINE)
+for _ in $(seq 30); do
+    line=$(journalctl -u "$SERVICE" --since "$since" -o cat --no-pager | grep -m1 'RuLeaks.ArchiveBox commit' || true)
+    if [ -n "$line" ]; then
+        echo "$line"
+        if [[ "$line" == *"$expected"* ]]; then
+            exit 0
+        fi
+        echo "archivebox-update: запущена не та версия, ожидалось: $expected" >&2
+        exit 1
+    fi
+    if ! systemctl is-active --quiet "$SERVICE" && systemctl is-failed --quiet "$SERVICE"; then
+        break
+    fi
+    sleep 1
+done
+echo "archivebox-update: служба не сообщила версию, лог:" >&2
+journalctl -u "$SERVICE" --since "$since" --no-pager | tail -30 >&2
+exit 1
