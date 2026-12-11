@@ -6,7 +6,8 @@
 
 [Interface]
 Address = 10.77.0.1/24
-PrivateKey = <содержимое /etc/wireguard/lxc.key>
+# закрытый ключ читается из файла — в конфиг не копируется
+PostUp = wg set %i private-key /etc/wireguard/lxc.key
 
 # --- канал bg-sofia: VDS Болгария ---------------------------------------------------------------------------
 [Peer]

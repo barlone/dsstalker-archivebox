@@ -290,15 +290,40 @@ curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>  
 
 ### А. Выходной узел (на каждом VDS)
 
-Debian 12 / Ubuntu 24.04, ничего постороннего. SSH держать открытым во второй сессии, пока не проверен вход заново.
+Debian 12/13 или Ubuntu 24.04, ничего постороннего. Входить по IPv4 (SSH в фильтре — только IPv4); вторую
+SSH-сессию держать открытой, пока не проверен вход заново.
 
 ```bash
-apt install --no-install-recommends wireguard-tools microsocks nftables
+apt update && apt full-upgrade
+apt install --no-install-recommends nftables wireguard-tools systemd-resolved   # resolved: DNS для microsocks — 127.0.0.53
+# Debian не даёт resolved ни DNS-серверов, ни запасных: взять прежние из /etc/.resolv.conf.systemd-resolved.bak
+# (частные адреса провайдера фильтр microsocks не пропустит — тогда публичные); LLMNR/mDNS узлу не нужны
+mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNS=1.1.1.1 8.8.8.8\nLLMNR=no\nMulticastDNS=no\n' > /etc/systemd/resolved.conf.d/upstream.conf
+systemctl restart systemd-resolved
+resolvectl status | head; getent hosts example.com                              # резолвер работает
+# microsocks пробует только первый адрес имени, без перехода на другой: при сбое IPv6 сайт «недоступен».
+# Сначала IPv4 (сайты только с IPv6 откроются по IPv6):
+echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
+getent ahosts example.com | head -1                                             # → IPv4-адрес
+ss -ltnp | grep sshd                  # порт SSH → SSH_PORT в фильтре
+useradd --system --no-create-home --shell /usr/sbin/nologin microsocks   # до фильтра: nft ищет его по имени
+nano /etc/nftables.conf               # = deploy/exit-node/exit-node.nft: HYPERVISOR_IP, SSH_FROM, SSH_PORT — свои
+nft -c -f /etc/nftables.conf
+# страховка: если после включения фильтра войти не выйдет, через 3 минуты правила сбросятся сами
+systemd-run --on-active=180 --unit=nft-rollback /usr/sbin/nft flush ruleset
+systemctl enable nftables && systemctl restart nftables
+#   …в НОВОЙ ssh-сессии вход получился → отменить страховку:
+systemctl stop nft-rollback.timer
+apt install --no-install-recommends microsocks
+systemctl disable --now microsocks 2>/dev/null; true   # если пакет принёс свой юнит — заменяется нашим ниже
 umask 077; wg genkey | tee /etc/wireguard/node.key | wg pubkey > /etc/wireguard/node.pub
+```
+
+Дальше — ключ LXC (шаг Б, `lxc.pub`) и:
+
+```bash
 nano /etc/wireguard/wg0.conf          # по deploy/exit-node/wg0.conf.example: Address 10.77.0.N, ключ узла, ключ LXC
-nano /etc/nftables.conf               # = deploy/exit-node/exit-node.nft: HYPERVISOR_IP, SSH_FROM — свои
-nft -c -f /etc/nftables.conf && systemctl enable --now nftables && systemctl restart nftables
-useradd --system --no-create-home --shell /usr/sbin/nologin microsocks
 nano /etc/systemd/system/microsocks.service   # = deploy/exit-node/microsocks.service, -i 10.77.0.N
 systemctl daemon-reload && systemctl enable --now wg-quick@wg0 microsocks
 ss -ltnp | grep 1080                  # → только 10.77.0.N:1080

@@ -5,7 +5,8 @@
 [Interface]
 Address = 10.77.0.2/24
 ListenPort = 51820
-PrivateKey = <содержимое /etc/wireguard/node.key>
+# закрытый ключ читается из файла — в конфиг не копируется
+PostUp = wg set %i private-key /etc/wireguard/node.key
 
 # LXC dsstalker (за NAT гипервизора: Endpoint не нужен, туннель открывает LXC)
 [Peer]
