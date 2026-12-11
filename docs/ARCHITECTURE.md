@@ -450,7 +450,10 @@ psycopg 3, поэтому `sslmode` и пр. задаются переменны
   `config/common.py`, `services/runner.py`, `services/process_service.py`, `api/v1_cli.py`), allowlist API
   `RULEAKS_API_ALLOWED_PLUGINS` (`config/common.py` `ServerConfig`, `api/v1_cli.py`), поле `output_dir` в
   `SnapshotSchema` (`api/v1_core.py`), собственный плагин `pdfcompress` (`ruleaks_plugins/`, подключён в
-  `get_plugin_catalog()` в `plugins/discovery.py`); тесты — `tests/test_ruleaks_capture_api.py` и поправленные
+  `get_plugin_catalog()` в `plugins/discovery.py`), строка версии в логе службы (`archivebox server` первой
+  строкой пишет `[i] RuLeaks.ArchiveBox commit <12 знаков> (ArchiveBox 0.9.77, abx-plugins …, abx-dl …, abxpkg …)`,
+  `get_RULEAKS_VERSION_LINE()` в `config/version.py`; номеров релизов у форка нет — версия = коммит из `.git`, при
+  копировании кода без `.git` — `unknown`); тесты — `tests/test_ruleaks_capture_api.py` и поправленные
   upstream-тесты, которые использовали запрещённые плагины как пример.
 - bumpver: `tag=false`, `push=false` — форк не выпускает релизы.
 

@@ -124,3 +124,21 @@ def get_BUILD_TIME() -> str:
 
 
 VERSION: str = detect_installed_version()
+
+
+# RuLeaks: one line that identifies the running fork build in the service log (`archivebox server` prints it first).
+# The fork has no release numbers: the git commit is the version (read from .git, as for `archivebox version`), plus
+# the upstream version and the pinned plugin packages that do the actual capture.
+RULEAKS_VERSION_DISTRIBUTIONS = ("abx-plugins", "abx-dl", "abxpkg")
+
+
+def get_RULEAKS_VERSION_LINE() -> str:
+    commit_hash = get_COMMIT_HASH()
+    packages = []
+    for distribution in RULEAKS_VERSION_DISTRIBUTIONS:
+        try:
+            packages.append(f"{distribution} {importlib.metadata.version(distribution)}")
+        except importlib.metadata.PackageNotFoundError:
+            packages.append(f"{distribution} missing")
+    commit = commit_hash[:12] if commit_hash else "unknown"
+    return f"RuLeaks.ArchiveBox commit {commit} (ArchiveBox {VERSION}, {', '.join(packages)})"

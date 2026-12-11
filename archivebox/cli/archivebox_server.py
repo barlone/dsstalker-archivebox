@@ -237,6 +237,11 @@ def server(
 ) -> None:
     """Run the ArchiveBox HTTP server"""
     from archivebox.config.common import get_config
+    from archivebox.config.version import get_RULEAKS_VERSION_LINE
+
+    # RuLeaks: fork build in the service log; plain write, not rich, so journald gets it on one unwrapped line
+    sys.stdout.write(f"[i] {get_RULEAKS_VERSION_LINE()}\n")
+    sys.stdout.flush()
 
     config = get_config()
     runserver_args = list(runserver_args or (config.BIND_ADDR,))

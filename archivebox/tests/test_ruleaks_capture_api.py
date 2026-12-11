@@ -289,6 +289,10 @@ def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
     with use_archivebox_db(tmp_path):
         assert Crawl.objects.count() == 1
         assert Crawl.objects.get().config["PLUGINS"] == "archivewebpage,PDF,pdfcompress,title"
+    # RuLeaks: the fork build is the first line of the service log
+    from archivebox.config.version import get_RULEAKS_VERSION_LINE
+
+    assert f"[i] {get_RULEAKS_VERSION_LINE()}\n" in server.log_path.read_text()
 
 
 def _write_uncompressed_pdf(path, pages=3):
@@ -383,3 +387,19 @@ def test_pdfcompress_hook_skips_without_pdf_or_when_disabled(tmp_path):
     assert result.returncode == 0, result.stderr
     assert [(record["status"], record["output_str"]) for record in records] == [("skipped", "PDFCOMPRESS_ENABLED=False")]
     assert not (tmp_path / "pdfcompress" / "output.pdf").exists()
+
+
+def test_version_line_names_the_checked_out_commit_and_capture_packages(tmp_path):
+    import importlib.metadata
+    import subprocess
+
+    from archivebox.config.version import PACKAGE_DIR, VERSION, get_RULEAKS_VERSION_LINE
+
+    head = subprocess.run(
+        ["git", "-C", str(PACKAGE_DIR.parent), "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    line = get_RULEAKS_VERSION_LINE()
+
+    assert line.startswith(f"RuLeaks.ArchiveBox commit {head[:12]} (ArchiveBox {VERSION}, ")
+    for distribution in ("abx-plugins", "abx-dl", "abxpkg"):
+        assert f"{distribution} {importlib.metadata.version(distribution)}" in line

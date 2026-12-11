@@ -250,6 +250,7 @@ systemctl daemon-reload
 systemctl enable --now ruleaks-archivebox
 systemctl status ruleaks-archivebox --no-pager
 journalctl -u ruleaks-archivebox -f        # логи
+journalctl -u ruleaks-archivebox -b | grep "RuLeaks.ArchiveBox commit" | tail -1   # запущенная версия (коммит)
 ```
 
 Пути и лимиты (`MemoryHigh`, `MemoryMax`, `CPUQuota`) в юните — под конкретный LXC.
@@ -411,6 +412,7 @@ find /srv/archivebox/app ! -perm -o+r | head   # → пусто; иначе: chm
 archivebox-cli init            # применяет миграции; права users/ruleaks (шаг 8) не трогает
 archivebox-cli install         # если сменились версии плагинов
 systemctl restart ruleaks-archivebox
+journalctl -u ruleaks-archivebox -n 200 | grep "RuLeaks.ArchiveBox commit" | tail -1   # = git log -1 --format=%h
 ```
 
 Перед обновлением upstream-версии внутри форка — `docs/ARCHITECTURE.md` §9: пройти список плагинов и
