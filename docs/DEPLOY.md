@@ -39,7 +39,7 @@ Debian 12 / Ubuntu 22.04+:
 
 ```bash
 apt update
-apt install -y git curl ca-certificates sudo nftables poppler-utils \
+apt install -y git curl ca-certificates sudo nftables poppler-utils qpdf \
   fonts-liberation fonts-noto-core fonts-noto-color-emoji \
   libasound2 libatk-bridge2.0-0 libatk1.0-0 libcairo2 libcups2 libdbus-1-3 libexpat1 libfontconfig1 libgbm1 \
   libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 libpangocairo-1.0-0 libx11-6 libx11-xcb1 libxcb1 \
@@ -47,7 +47,7 @@ apt install -y git curl ca-certificates sudo nftables poppler-utils \
   libxss1 libxtst6 xdg-utils
 ```
 
-- `poppler-utils` — `pdftoppm` для плагина `pdf`.
+- `poppler-utils` — `pdftoppm` для плагина `pdf`; `qpdf` — пережатие PDF (плагин форка `pdfcompress`).
 - `libasound2 … xdg-utils` — системные библиотеки Chrome (puppeteer ставит их сам только от root, поэтому заранее).
   В Debian 13 / Ubuntu 24.04 (переход на 64-битный time_t) часть пакетов переименована с суффиксом `t64`:
   `libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 libglib2.0-0t64 libgtk-3-0t64` вместо
@@ -162,7 +162,7 @@ archivebox-cli init --install
 
 `init` создаёт схему в PostgreSQL (миграции) и папки коллекции; `--install` ставит бинари **только** для плагинов
 из `PLUGINS` в `/srv/archivebox/data/lib`: Chrome (puppeteer), Node 24.22.1 и pnpm-пакеты, расширения Chrome
-ArchiveWeb.page, uBlock Origin Lite, I Still Don't Care About Cookies, `pdftoppm` (из шага 1). Нужен выход в
+ArchiveWeb.page, uBlock Origin Lite, I Still Don't Care About Cookies, `pdftoppm` и `qpdf` (из шага 1). Нужен выход в
 интернет (npm, Chrome Web Store, storage.googleapis.com) — фильтр шага 6 его не закрывает.
 
 Если установка Node падает (провайдер требует ровно 24.22.1), поставить эту версию вручную от root и повторить:
@@ -189,7 +189,7 @@ archivebox-cli install
 окажутся у root, и сервис не сможет их читать и обновлять.
 
 Проверка: `archivebox-cli version` — у `chromium`, `node`, `archivewebpage`, `ublock`, `istilldontcareaboutcookies`,
-`pdftoppm` найден путь, остальные плагины `disabled`. `PACKAGE_DIR … invalid` — косметика: upstream проверяет бит
+`pdftoppm`, `qpdf` найден путь, остальные плагины `disabled`. `PACKAGE_DIR … invalid` — косметика: upstream проверяет бит
 исполнения у `archivebox/__main__.py`, а сервис запускается через `.venv/bin/archivebox`.
 
 ## 8. Права на чтение снимков для dsStalker
@@ -267,24 +267,27 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "$H" -H 'Content-Type: application/j
 
 # настоящий захват WACZ + PDF
 curl -s -H "$H" -H 'Content-Type: application/json' -d '{"urls":["https://example.com/"],
-  "plugins":"chrome,archivewebpage,pdf,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "plugins":"chrome,archivewebpage,pdf,pdfcompress,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
   "depth":0,"parser":"url_list","only_new":false,"persona":"Default"}' http://127.0.0.1:5797/api/v1/cli/add
 # → result.crawl_id; ждать status == "sealed":
 curl -s -H "$H" "http://127.0.0.1:5797/api/v1/core/snapshots?crawl_id=<crawl_id>&with_archiveresults=true"
-# файлы — в output_dir из ответа: archivewebpage/*.wacz, pdf/output.pdf; читаются пользователем dsStalker:
+# файлы — в output_dir из ответа: archivewebpage/*.wacz, pdfcompress/output.pdf (пережатый PDF;
+# pdf/output.pdf — исходный); читаются пользователем dsStalker:
 sudo -u <пользователь dsStalker> ls -l <output_dir>/pdf/
 # удаление
 curl -s -X DELETE -H "$H" http://127.0.0.1:5797/api/v1/crawls/crawl/<crawl_id>   # success: true; повторно — 404
 ```
 
-Если `pdf` или `archivewebpage` в `archiveresults` со статусом `failed` — текст ошибки в `output_str`; частые
+Если `pdf`, `pdfcompress` или `archivewebpage` в `archiveresults` со статусом `failed` — текст ошибки в `output_str`; частые
 причины: нет user namespaces (Chrome не стартует), нет системных библиотек, мало `/dev/shm`.
 
 ## 12. Каналы выхода
 
 Схема и все решения — `docs/ARCHITECTURE.md` §6, «Каналы выхода». Шаги А–Б ничего не ломают (туннели и прокси),
-**шаг В (фильтр «только каналы») — только вместе с `RULEAKS_CHANNELS`** и версией форка и dsStalker с каналами: без
-канала Chrome захвата идёт напрямую, а фильтр это запрещает — захваты перестанут получаться.
+**шаг В — фильтр «только каналы» и `RULEAKS_CHANNELS` вместе**, на версиях форка и dsStalker с каналами. По
+отдельности захваты не получаются: без канала Chrome идёт напрямую, а новый фильтр это запрещает; с каналом, но со
+старым фильтром прокси в туннеле (`10.77.0.0/24` — частная сеть) для `archivebox` закрыт — навигация висит до
+таймаута, на узле соединений нет.
 
 Адреса: LXC в туннелях — `10.77.0.1`, узел N — `10.77.0.N` (Болгария — `10.77.0.2`), SOCKS5 — порт 1080.
 
@@ -361,7 +364,7 @@ curl -m10 -sS -x socks5h://127.0.0.1:1080 -o /dev/null -w '%{http_code}\n' https
 curl -m5 -sS -x socks5h://127.0.0.1:1080 http://127.0.0.1:3001/ ; echo "→ должно оборваться"
 ```
 
-### В. Фильтр «только каналы» (вместе с кодом форка)
+### В. Фильтр «только каналы» (вместе с `RULEAKS_CHANNELS`)
 
 ```bash
 install -d /etc/nftables.maintenance

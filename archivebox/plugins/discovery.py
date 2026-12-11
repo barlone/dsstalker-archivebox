@@ -29,6 +29,8 @@ class PluginSpecialConfig(TypedDict):
 
 BUILTIN_PLUGINS_DIR = Path(get_plugins_dir()).resolve()
 USER_PLUGINS_DIR = CONSTANTS.USER_PLUGINS_DIR
+# RuLeaks: the fork's own plugins (pdfcompress), shipped with the code; user plugins still override them by name
+RULEAKS_PLUGINS_DIR = (Path(__file__).resolve().parent.parent / "ruleaks_plugins").resolve()
 
 
 def iter_plugin_dirs() -> list[Path]:
@@ -38,7 +40,7 @@ def iter_plugin_dirs() -> list[Path]:
 
 @lru_cache(maxsize=1)
 def get_plugin_catalog() -> PluginCatalog:
-    return PluginCatalog.discover(extra_plugin_dirs=[USER_PLUGINS_DIR], runtime="archivebox")
+    return PluginCatalog.discover(extra_plugin_dirs=[RULEAKS_PLUGINS_DIR, USER_PLUGINS_DIR], runtime="archivebox")  # RuLeaks
 
 
 # RuLeaks: plugins that must never run in this fork (docs/ARCHITECTURE.md §5): they send the target URL or page

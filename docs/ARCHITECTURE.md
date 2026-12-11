@@ -104,7 +104,7 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 ```json
 {
   "urls": ["https://example.com/page"],
-  "plugins": "chrome,archivewebpage,pdf,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
+  "plugins": "chrome,archivewebpage,pdf,pdfcompress,title,favicon,headers,redirects,modalcloser,istilldontcareaboutcookies,ublock,infiniscroll",
   "depth": 0,
   "parser": "url_list",
   "only_new": false,
@@ -115,8 +115,9 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 }
 ```
 
-- `plugins` — строка через запятую, подмножество `RULEAKS_API_ALLOWED_PLUGINS` (§5): только WACZ — без `pdf`, только
-  PDF — без `archivewebpage`. Другой плагин или пустая строка → 422 с перечнем разрешённых.
+- `plugins` — строка через запятую, подмножество `RULEAKS_API_ALLOWED_PLUGINS` (§5): только WACZ — без `pdf` и
+  `pdfcompress`, только PDF — без `archivewebpage`. `pdfcompress` сам подтягивает `pdf` и `chrome` (свои
+  `required_plugins`). Другой плагин или пустая строка → 422 с перечнем разрешённых.
 - `only_new=false` обязательно, иначе повторный архив того же URL не снимется. `snapshot_max_size` (байт) и
   `crawl_timeout` (сек), `0` — без лимита; соблюдение — открытый вопрос §10.
 - `tag` не передавать: снимок ищется только по `crawl_id`, на сервере не остаётся строк тегов.
@@ -148,7 +149,8 @@ ArchiveBox — по сути «обработчик заданий» с REST API
 **3. Забрать файлы** — с диска, не по HTTP. Путь файла из `output_files` результата (как
 `ArchiveResult._resolve_output_file_path`): ключ с `"root_relative": true` или уже начинающийся с `<plugin>/` —
 `<output_dir>/<ключ>`; иначе `<output_dir>/<plugin>/<ключ>`. Ключи с `..` или абсолютные — отбрасывать. Для архива:
-`archivewebpage` → `*.wacz`, `pdf` → `output.pdf`; метаданные `title`/`headers`/`redirects` — маленькие
+`archivewebpage` → `*.wacz`, `pdfcompress` → `output.pdf` (пережатый); если `pdfcompress` не
+`succeeded` или не запрошен — `pdf` → `output.pdf` (исходный); метаданные `title`/`headers`/`redirects` — маленькие
 JSON/текст, идут в `manifest.json`. dsStalker читает файлы правами группы на чтение `data/archive/` и считает sha256
 каждого. Путь брать только из `output_dir`, собственную сборку пути не делать.
 
@@ -176,6 +178,12 @@ dsStalker передаёт **явный список** — никогда «вс
 
 **Поддерживаются два формата архива: WACZ и PDF.** Разрешены только:
 - форматы — `archivewebpage` (WACZ: страница со всеми ресурсами, воспроизводится в ReplayWeb.page) и `pdf`;
+- `pdfcompress` — плагин форка (`archivebox/ruleaks_plugins/pdfcompress/`, хук `on_Snapshot__53_pdfcompress.py`): после
+  `pdf` (хуки снимка идут последовательно по номеру) пережимает `pdf/output.pdf` через `qpdf` без потерь
+  (`--recompress-flate --compression-level=9 --object-streams=generate`) в `pdfcompress/output.pdf`; исходный файл
+  не трогается. Если меньше не стало — кладёт копию исходного. `PDFCOMPRESS_OPTIMIZE_IMAGES=True` добавляет
+  `--optimize-images` (перекодирует картинки в JPEG — с потерями; по умолчанию выключено). Нет `pdf/output.pdf` —
+  `skipped`. WACZ не пережимается: это уже ZIP со сжатыми данными внутри;
 - браузер — `chrome` (общий для обоих);
 - метаданные для карточки архива и `manifest.json` — `title`, `favicon`, `headers`, `redirects` (`ssl` в abx-plugins 0.9.77 — пустое пространство имён без хуков, не передаётся);
 - очистка страницы перед снятием — `modalcloser`, `istilldontcareaboutcookies` (баннеры кук), `ublock` (реклама,
@@ -243,12 +251,12 @@ WAF. Профили с куками (`personas`) — отдельное реше
 - **Бинари — только для WACZ и PDF.** Так как `PLUGINS` в `archivebox.env` перечисляет только разрешённые плагины,
   `archivebox-cli init --install` ставит в `ABXPKG_LIB_DIR` лишь: Chrome (через puppeteer), Node 24.22.1 (ровно эта
   версия, от неё же pnpm-пакеты `abxbus`, `@puppeteer/browsers`, `puppeteer`), расширения Chrome ArchiveWeb.page,
-  uBlock Origin Lite и I Still Don't Care About Cookies (из Chrome Web Store) и `pdftoppm`. Без single-file, yt-dlp,
-  ffmpeg, wget, sonic и пр. Upstream по умолчанию кладёт бинари в `~/.config/abx/lib`; в `archivebox.env` —
+  uBlock Origin Lite и I Still Don't Care About Cookies (из Chrome Web Store), `pdftoppm` и `qpdf`. Без single-file,
+  yt-dlp, ffmpeg, wget, sonic и пр. Upstream по умолчанию кладёт бинари в `~/.config/abx/lib`; в `archivebox.env` —
   `ABXPKG_LIB_DIR=/srv/archivebox/data/lib`, `HOME`/`XDG_*` — `/srv/archivebox/home`.
-- **Системные пакеты (root, один раз).** `apt install poppler-utils` (`pdftoppm` для плагина `pdf`) и системные
-  библиотеки Chrome (puppeteer ставит их с `--install-deps`, но для этого нужен root — проще поставить заранее:
-  `npx @puppeteer/browsers install chrome --install-deps` от root либо пакеты из документации puppeteer). Ставит ли
+- **Системные пакеты (root, один раз).** `apt install poppler-utils qpdf` (`pdftoppm` для плагина `pdf`, `qpdf` для
+  `pdfcompress`) и системные библиотеки Chrome (puppeteer ставит их с `--install-deps`, но для этого нужен root —
+  проще поставить заранее: `npx @puppeteer/browsers install chrome --install-deps` от root либо пакеты из документации puppeteer). Ставит ли
   abxpkg Node 24.22.1 сам без root, или его надо положить в `PATH` заранее, — проверить на прототипе (§10).
 - **Запуск.** systemd-юнит (`deploy/systemd/ruleaks-archivebox.service`) с `archivebox server` (BIND_ADDR по
   умолчанию `127.0.0.1:5797`; supervisord внутри поднимает `worker_uvicorn` (API), `worker_runner` (`archivebox run`)
@@ -441,8 +449,9 @@ psycopg 3, поэтому `sslmode` и пр. задаются переменны
 - Правки кода форка (`grep -rn "RuLeaks:" archivebox`): запрет плагинов (`plugins/discovery.py`,
   `config/common.py`, `services/runner.py`, `services/process_service.py`, `api/v1_cli.py`), allowlist API
   `RULEAKS_API_ALLOWED_PLUGINS` (`config/common.py` `ServerConfig`, `api/v1_cli.py`), поле `output_dir` в
-  `SnapshotSchema` (`api/v1_core.py`); тесты — `tests/test_ruleaks_capture_api.py` и поправленные upstream-тесты,
-  которые использовали запрещённые плагины как пример.
+  `SnapshotSchema` (`api/v1_core.py`), собственный плагин `pdfcompress` (`ruleaks_plugins/`, подключён в
+  `get_plugin_catalog()` в `plugins/discovery.py`); тесты — `tests/test_ruleaks_capture_api.py` и поправленные
+  upstream-тесты, которые использовали запрещённые плагины как пример.
 - bumpver: `tag=false`, `push=false` — форк не выпускает релизы.
 
 ## 10. Открытые вопросы (проверить прототипом)

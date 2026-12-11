@@ -261,7 +261,7 @@ def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
 
     init_archive(tmp_path)
     port = get_free_port()
-    env = cli_env(port=port, server=True, RULEAKS_API_ALLOWED_PLUGINS="chrome,archivewebpage,pdf,title")
+    env = cli_env(port=port, server=True, RULEAKS_API_ALLOWED_PLUGINS="chrome,archivewebpage,pdf,pdfcompress,title")
     token = create_admin_and_token(tmp_path)
     server = start_archivebox_server(tmp_path, env=env, port=port, log_name="ruleaks-allowlist.log")
     try:
@@ -277,7 +277,7 @@ def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
 
         singlefile = add("archivewebpage,singlefile")
         empty = add("")
-        allowed = add("archivewebpage,PDF,title")
+        allowed = add("archivewebpage,PDF,pdfcompress,title")
     finally:
         stop_archivebox_process(server)
 
@@ -288,4 +288,98 @@ def test_api_cli_add_enforces_deployment_plugin_allowlist(tmp_path):
     assert allowed.status_code == 200, allowed.text
     with use_archivebox_db(tmp_path):
         assert Crawl.objects.count() == 1
-        assert Crawl.objects.get().config["PLUGINS"] == "archivewebpage,PDF,title"
+        assert Crawl.objects.get().config["PLUGINS"] == "archivewebpage,PDF,pdfcompress,title"
+
+
+def _write_uncompressed_pdf(path, pages=3):
+    """A valid PDF whose content streams are large, repetitive and stored without compression (like a raw print)."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>"]
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(pages))
+    objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {pages} >>".encode())
+    for i in range(pages):
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {4 + 2 * i} 0 R >>".encode())
+        body = b"".join(f"{x} {y} 10 10 re f\n".encode() for x in range(0, 590, 12) for y in range(0, 840, 12))
+        objects.append(b"<< /Length %d >>\nstream\n" % len(body) + body + b"\nendstream")
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    path.write_bytes(bytes(out))
+
+
+def _run_pdfcompress_hook(snap_dir, **env_overrides):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from archivebox.plugins.discovery import get_capture_plugin_catalog
+
+    (hook,) = [
+        hook for _plugin, hook in get_capture_plugin_catalog().hooks("Snapshot", names=["pdfcompress"]) if hook.plugin_name == "pdfcompress"
+    ]
+    env = {**os.environ, "SNAP_DIR": str(snap_dir), **env_overrides}
+    # the hook's shebang runs `abxpkg` from the venv, as the runner does
+    env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), env.get("PATH", "")])
+    result = subprocess.run(
+        [str(hook.path), "--url=https://example.com/ruleaks-pdf"], cwd=snap_dir, env=env, capture_output=True, text=True, timeout=120
+    )
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    return result, [record for record in records if record.get("type") == "ArchiveResult"]
+
+
+def test_pdfcompress_is_a_capture_plugin_that_runs_after_pdf():
+    from archivebox.plugins.discovery import RULEAKS_PLUGINS_DIR, get_capture_plugin_catalog
+
+    catalog = get_capture_plugin_catalog()
+    assert catalog["pdfcompress"].path.is_relative_to(RULEAKS_PLUGINS_DIR)
+    # requesting pdfcompress alone pulls in pdf and chrome
+    assert {"pdfcompress", "pdf", "chrome"} <= set(catalog.select(["pdfcompress"]))
+    hook_plugins = [hook.plugin_name for _plugin, hook in catalog.hooks("Snapshot", names=["pdf", "pdfcompress"])]
+    assert hook_plugins.index("pdf") < hook_plugins.index("pdfcompress")
+
+
+def test_pdfcompress_hook_recompresses_pdf_with_qpdf(tmp_path):
+    import shutil
+    import subprocess
+
+    qpdf = shutil.which("qpdf")
+    assert qpdf, "qpdf must be installed (apt install qpdf, docs/DEPLOY.md step 1)"
+    source = tmp_path / "pdf" / "output.pdf"
+    source.parent.mkdir()
+    _write_uncompressed_pdf(source)
+    original = source.read_bytes()
+
+    result, records = _run_pdfcompress_hook(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert [record["status"] for record in records] == ["succeeded"]
+    output = tmp_path / "pdfcompress" / "output.pdf"
+    assert 0 < output.stat().st_size < len(original) // 2
+    assert f"{len(original)} -> {output.stat().st_size} bytes" in records[0]["output_str"]
+    assert source.read_bytes() == original
+    check = subprocess.run([qpdf, "--check", str(output)], capture_output=True, text=True)
+    assert check.returncode == 0, check.stdout + check.stderr
+    pages = subprocess.run([qpdf, "--show-npages", str(output)], capture_output=True, text=True)
+    assert pages.stdout.strip() == "3"
+    assert not list(output.parent.glob(".*.tmp"))
+
+
+def test_pdfcompress_hook_skips_without_pdf_or_when_disabled(tmp_path):
+    result, records = _run_pdfcompress_hook(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert [record["status"] for record in records] == ["skipped"]
+    assert not (tmp_path / "pdfcompress" / "output.pdf").exists()
+
+    source = tmp_path / "pdf" / "output.pdf"
+    source.parent.mkdir()
+    _write_uncompressed_pdf(source)
+    result, records = _run_pdfcompress_hook(tmp_path, PDFCOMPRESS_ENABLED="False")
+    assert result.returncode == 0, result.stderr
+    assert [(record["status"], record["output_str"]) for record in records] == [("skipped", "PDFCOMPRESS_ENABLED=False")]
+    assert not (tmp_path / "pdfcompress" / "output.pdf").exists()

@@ -95,11 +95,15 @@ Secrets go to `/srv/archivebox/archivebox.env` (mode 600) or `ArchiveBox.conf` �
   safety net. Never set `REVERSE_PROXY_WHITELIST` (local processes could log in via the `Remote-User` header).
 - **Plugins per request**: dsStalker always sends an explicit `plugins` list in `POST /api/v1/cli/add`
   (ARCHITECTURE.md §5), never "everything enabled". **Only two archive formats: WACZ (`archivewebpage`) and PDF
-  (`pdf`)**, plus `chrome`, metadata (`title,favicon,headers,redirects`) and page cleanup
+  (`pdf`, plus `pdfcompress`)**, plus `chrome`, metadata (`title,favicon,headers,redirects`) and page cleanup
   (`modalcloser,istilldontcareaboutcookies,ublock,infiniscroll`). Enforced by `RULEAKS_API_ALLOWED_PLUGINS`
   (`ServerConfig`, set in the env file; `cli/add` with any other plugin or an empty list → 422); the same set in
   `PLUGINS` limits `install` to these binaries. API-level only — the runner and upstream tests still run any
   non-forbidden plugin.
+- **Fork plugins**: `archivebox/ruleaks_plugins/` (added to `get_plugin_catalog()` in `plugins/discovery.py`), same
+  layout as `abx_plugins/plugins/<name>/`; hook files must be committed executable (`git update-index --chmod=+x`).
+  `pdfcompress` (hook 53, after `pdf` 52) recompresses `pdf/output.pdf` losslessly with `qpdf` (apt package) into
+  `pdfcompress/output.pdf`; its tests need `qpdf` installed.
 
 ## API used by dsStalker
 

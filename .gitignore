@@ -19,4 +19,5 @@ index.sqlite3*
 
 # Local credentials (never commit)
 gittoken
+dbpassword
 

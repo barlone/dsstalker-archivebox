@@ -1,0 +1,52 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PDF recompression (RuLeaks)",
+  "description": "Recompress the pdf plugin's output.pdf with qpdf (lossless by default) into pdfcompress/output.pdf.",
+  "type": "object",
+  "additionalProperties": false,
+  "required_plugins": [
+    "pdf"
+  ],
+  "required_binaries": [
+    {
+      "name": "{QPDF_BINARY}",
+      "binproviders": "env,apt,brew",
+      "min_version": null,
+      "overrides": {
+        "apt": {"install_args": ["qpdf"]},
+        "brew": {"install_args": ["qpdf"]}
+      }
+    }
+  ],
+  "output_mimetypes": [
+    "application/pdf"
+  ],
+  "properties": {
+    "PDFCOMPRESS_ENABLED": {
+      "type": "boolean",
+      "default": true,
+      "description": "Recompress the captured PDF with qpdf"
+    },
+    "PDFCOMPRESS_TIMEOUT": {
+      "type": "integer",
+      "default": 60,
+      "minimum": 5,
+      "x-fallback": "TIMEOUT",
+      "description": "Timeout for qpdf in seconds"
+    },
+    "PDFCOMPRESS_OPTIMIZE_IMAGES": {
+      "type": "boolean",
+      "default": false,
+      "description": "Also re-encode eligible images as JPEG (qpdf --optimize-images): smaller, but lossy"
+    },
+    "QPDF_BINARY": {
+      "type": "string",
+      "default": "qpdf",
+      "description": "qpdf binary used for recompression"
+    }
+  },
+  "category": "main",
+  "display_order": 31,
+  "snapshot_output_group": "raster",
+  "snapshot_output_order": 2
+}
