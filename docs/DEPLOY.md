@@ -74,6 +74,7 @@ install -d -o archivebox -g archivebox  -m 700 /srv/archivebox/home
 ## 3. Код и Python
 
 ```bash
+umask 022                                                                             # код и .venv читает archivebox
 curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh   # uv; или: pip install uv
 git clone <url репозитория> /srv/archivebox/app                                      # или rsync с машины разработки
 cd /srv/archivebox/app
@@ -402,9 +403,11 @@ nft -f /etc/nftables.d/archivebox-egress-channels.nft
 ## Обновление
 
 ```bash
+umask 022                      # иначе новые и изменённые файлы root недоступны archivebox (PermissionError)
 cd /srv/archivebox/app
 git pull
 UV_PYTHON_INSTALL_DIR=/srv/archivebox/python uv sync --frozen --no-dev --python 3.13
+find /srv/archivebox/app ! -perm -o+r | head   # → пусто; иначе: chmod -R go+rX /srv/archivebox/app
 archivebox-cli init            # применяет миграции; права users/ruleaks (шаг 8) не трогает
 archivebox-cli install         # если сменились версии плагинов
 systemctl restart ruleaks-archivebox
